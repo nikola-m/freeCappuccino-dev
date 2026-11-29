@@ -10,6 +10,7 @@ subroutine write_restart_files
   use variables
   use statistics
   use clsvof, only: twoPhase, clsvof_write_restart
+  use phase_change, only: phaseChange, pc_write_restart
 
   implicit none
 
@@ -86,6 +87,8 @@ subroutine write_restart_files
   endif
 
   if( twoPhase ) call clsvof_write_restart
+
+  if( phaseChange ) call pc_write_restart
 
   write(6,'(a)') ' '
   write(6,'(a)') ' =*=*= Simulation restart files have been written! =*=*='

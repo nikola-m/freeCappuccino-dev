@@ -71,6 +71,7 @@ program cappuccino
   use twophase_pressure, only: calcp_twophase
   use moving_mesh, only: DynamicMesh, mm_advance
   use temperature
+  use phase_change, only: phaseChange, pc_time_shift, calc_phase_change, pc_monitor
   use energy_equation, only: calc_energy, calcEn
   use concentration
   use mhd
@@ -143,6 +144,9 @@ program cappuccino
       ! Update variables - shift in time: 
       call time_shift
 
+      ! Phase change: liquid fraction of the previous time levels.
+      if( phaseChange ) call pc_time_shift
+
       ! Automatic timescale for pseudotransient
       if ( autotime ) call set_timescale
 
@@ -206,7 +210,12 @@ program cappuccino
       if( lturb )    call modify_viscosity_turbulence
 
       ! Temperature or Total energy/Internal energy/Enhtalpy as energy variables
-      if( calcT )   call calculate_temperature
+      ! In the phase change case the temperature equation, with latent heat, is solved by the phase_change module.
+      if( phaseChange ) then
+        call calc_phase_change
+      elseif( calcT ) then
+        call calculate_temperature
+      endif
       
       ! The all-speeds coupled solver always solves the energy equation (total enthalpy by default)
       if( calcEn .or. ( ( coupled .or. asimple ) .and. compressible ) ) call calc_energy
@@ -236,7 +245,7 @@ program cappuccino
       ! We check here only residual norms of u-mom, v-mom, w-mom 
       source = max( resor(1),resor(2),resor(3) ) 
       
-      if( source.gt.slarge ) then
+      if( source.gt.slarge .or. source.ne.source ) then   ! also stop on NaN
         write(6,'(//,a)') " *** Program terminated -  iterations diverge! ***" 
         stop
       endif
@@ -251,6 +260,8 @@ program cappuccino
           call log_monitored_values
 
           if( twoPhase ) call clsvof_monitor
+
+          if( phaseChange ) call pc_monitor
 
           ! Write values at monitoring points
           ! call writehistory

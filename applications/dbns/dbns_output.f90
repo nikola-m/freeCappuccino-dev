@@ -1,0 +1,191 @@
+module dbns_output
+!
+! Purpose:
+!   Output of the density-based solver:
+!     - ParaView .vtu files (cell data) written with the freeCappuccino 'output' module, collected
+!       in vtk/dbns.pvd with their physical times,
+!     - plain-text cell data vtk/dbns_<step>.dat (x y z den u v w p T Mach) for post-processing scripts,
+!     - monitor file (step, time, dt, residual norms, extrema),
+!     - sampling of boundary patches: owner-cell values along chosen patches (sample_<patch>.dat).
+!
+use types
+use geometry
+use utils, only: get_unit
+use output, only: vtu_write_XML_header, vtu_write_XML_scalar_field, vtu_write_XML_vector_field, &
+                  vtu_write_XML_meshdata
+use dbns_parameters
+use dbns_physics, only: sound_speed
+use dbns_fields
+
+implicit none
+
+integer :: monitor_unit
+integer :: noutputs = 0
+real(dp), dimension(1000) :: output_time
+character(len=40), dimension(1000) :: output_file
+
+private :: noutputs, output_time, output_file
+
+contains
+
+
+subroutine open_monitor
+  implicit none
+  call get_unit( monitor_unit )
+  open( unit=monitor_unit, file='monitor_dbns' )
+  write( monitor_unit, '(a)' ) '# '//trim(title)
+  write( monitor_unit, '(a)' ) '#  step   time            dt              L2(dden/dt)     L2(dmx/dt)      L2(dmy/dt)'// &
+                               '      L2(dmz/dt)      L2(dE/dt)       min(p)          max(p)          max(Mach)'
+end subroutine
+
+
+subroutine write_monitor(itime, time, dt)
+!
+! Residual norms are the RMS of the time derivative over the last step, (con^{n+1}-con^n)/dt.
+!
+  implicit none
+  integer, intent(in) :: itime
+  real(dp), intent(in) :: time, dt
+
+  integer :: inp, iv
+  real(dp) :: rnorm(nvar), mach_max
+
+  rnorm = 0.0_dp
+  mach_max = 0.0_dp
+  do inp = 1, numCells
+    do iv = 1, nvar
+      rnorm(iv) = rnorm(iv) + ( (con(iv,inp)-con0(iv,inp))/dt )**2
+    enddo
+    mach_max = max( mach_max, sqrt(u(inp)**2+v(inp)**2+w(inp)**2)/sound_speed(den(inp),p(inp)) )
+  enddo
+  rnorm = sqrt( rnorm/numCells )
+
+  write( monitor_unit, '(i8,1x,10(es15.7,1x))' ) itime, time, dt, rnorm, minval(p(1:numCells)), &
+                                                maxval(p(1:numCells)), mach_max
+  flush( monitor_unit )
+
+  write(*,'(2x,a,i8,a,es12.5,a,es11.4,a,es11.4,a,2es11.4)') 'step ', itime, '  t = ', time, '  dt = ', dt, &
+        '  L2(dden/dt) = ', rnorm(1), '  p min/max = ', minval(p(1:numCells)), maxval(p(1:numCells))
+
+end subroutine
+
+
+subroutine write_solution(itime, time)
+!
+! Writes vtk/dbns_<itime>.vtu (+ .dat) and updates the ParaView collection vtk/dbns.pvd.
+!
+  implicit none
+  integer, intent(in) :: itime
+  real(dp), intent(in) :: time
+
+  integer :: ounit, inp, i
+  character(len=10) :: stepchar
+  real(dp), dimension(:), allocatable :: mach
+
+  call execute_command_line( 'mkdir -p vtk' )
+
+  allocate( mach(numCells) )
+  do inp = 1, numCells
+    mach(inp) = sqrt( u(inp)**2+v(inp)**2+w(inp)**2 )/sound_speed( den(inp), p(inp) )
+  enddo
+
+  write( stepchar, '(i0.6)' ) itime
+
+  call get_unit( ounit )
+  open( unit=ounit, file='vtk/dbns_'//trim(stepchar)//'.vtu' )
+  call vtu_write_XML_header( ounit )
+  call vtu_write_XML_scalar_field( ounit, 'density', den(1:numCells) )
+  call vtu_write_XML_vector_field( ounit, 'U', u(1:numCells), v(1:numCells), w(1:numCells) )
+  call vtu_write_XML_scalar_field( ounit, 'p', p(1:numCells) )
+  call vtu_write_XML_scalar_field( ounit, 'T', T(1:numCells) )
+  call vtu_write_XML_scalar_field( ounit, 'Mach', mach )
+  call vtu_write_XML_meshdata( ounit )
+  close( ounit )
+
+  open( unit=ounit, file='vtk/dbns_'//trim(stepchar)//'.dat' )
+  write( ounit, '(a,es22.14,a,i0)' ) '# time = ', time, '  step = ', itime
+  write( ounit, '(a)' ) '# x y z den u v w p T Mach'
+  do inp = 1, numCells
+    write( ounit, '(10es16.8)' ) xc(inp), yc(inp), zc(inp), den(inp), u(inp), v(inp), w(inp), p(inp), T(inp), mach(inp)
+  enddo
+  close( ounit )
+
+  ! ParaView collection with physical times
+  if ( noutputs < size(output_time) ) then
+    noutputs = noutputs + 1
+    output_time(noutputs) = time
+    output_file(noutputs) = 'dbns_'//trim(stepchar)//'.vtu'
+  endif
+
+  open( unit=ounit, file='vtk/dbns.pvd' )
+  write( ounit, '(a)' ) '<?xml version="1.0"?>'
+  write( ounit, '(a)' ) '<VTKFile type="Collection" version="0.1" byte_order="LittleEndian">'
+  write( ounit, '(2x,a)' ) '<Collection>'
+  do i = 1, noutputs
+    write( ounit, '(4x,a,es22.14,a,a,a)' ) '<DataSet timestep="', output_time(i), '" group="" part="0" file="', &
+                                           trim(output_file(i)), '"/>'
+  enddo
+  write( ounit, '(2x,a)' ) '</Collection>'
+  write( ounit, '(a)' ) '</VTKFile>'
+  close( ounit )
+
+  deallocate( mach )
+
+  write(*,'(2x,a,es14.6)') 'Solution written: vtk/dbns_'//trim(stepchar)//'.vtu, t = ', time
+
+end subroutine
+
+
+subroutine write_samples(time)
+!
+! Appends owner-cell values along the boundary patches listed in sample_patches to sample_<patch>.dat:
+! a header line '# t = <time>' followed by lines 'xf yf zf den u v w p' for every face of the patch.
+!
+  implicit none
+  real(dp), intent(in) :: time
+
+  integer :: k, ib, i, iface, ijp, sunit
+  logical :: found
+
+  do k = 1, size(sample_patches)
+
+    if ( len_trim(sample_patches(k)) == 0 ) cycle
+
+    found = .false.
+    do ib = 1, numBoundaries
+      if ( bcname(ib) /= sample_patches(k) ) cycle
+      found = .true.
+      call get_unit( sunit )
+      open( unit=sunit, file='sample_'//trim(bcname(ib))//'.dat', position='append' )
+      write( sunit, '(a,es22.14)' ) '# t = ', time
+      do i = 1, nfaces(ib)
+        iface = startFace(ib) + i
+        ijp = owner(iface)
+        write( sunit, '(8es16.8)' ) xf(iface), yf(iface), zf(iface), den(ijp), u(ijp), v(ijp), w(ijp), p(ijp)
+      enddo
+      close( sunit )
+    enddo
+
+    if ( .not. found ) then
+      write(*,'(a)') "  dbns: sample patch '"//trim(sample_patches(k))//"' not found - ignored."
+      sample_patches(k) = ' '
+    endif
+
+  enddo
+
+end subroutine
+
+
+subroutine clear_samples
+! Remove sample files from a previous run (they are written in append mode).
+  implicit none
+  integer :: k, sunit, ios
+  do k = 1, size(sample_patches)
+    if ( len_trim(sample_patches(k)) == 0 ) cycle
+    call get_unit( sunit )
+    open( unit=sunit, file='sample_'//trim(sample_patches(k))//'.dat', status='replace', iostat=ios )
+    if ( ios == 0 ) close( sunit )
+  enddo
+end subroutine
+
+end module dbns_output

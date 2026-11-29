@@ -37,6 +37,7 @@ module monitors
   use parameters
   use geometry
   use variables
+  use utils, only: get_unit
 
   implicit none
 
@@ -156,6 +157,12 @@ subroutine log_monitored_values
       case( 'mean_ke_diss')
         call mean_ke_dissipation
 
+      case( 'wall_force' )
+        call wall_force( monitored_location(i) )
+
+      case( 'wall_pressure' )
+        call wall_pressure( monitored_location(i) )
+
       ! case( 'field_value' )
       !   call field_value( monitored_location(i) )
 
@@ -258,6 +265,132 @@ subroutine surf_avg_shear( boundary_name )
   enddo
 
   write(*,'(3a,es15.7)') '  Shear at ', trim( boundary_name ) ,' =', sumss / sumsf
+
+end subroutine
+
+
+subroutine wall_force( boundary_name )
+!
+!  Purpose:
+!
+!    Logs the force of the fluid on a wall boundary (pressure and viscous parts) and the moment about the point
+!    (xmom,ymom,0), every time the monitors are called (end of each time step / iteration), to the file
+!    'wall_force_<boundary_name>.dat' with the columns
+!       time  Fx_pressure  Fy_pressure  Fx_viscous  Fy_viscous  Mz
+!    Dimensional values, for the whole boundary (for a 2D case: per the thickness of the mesh in z).
+!    Monitors file entry:   wall_force   <boundary name>
+!    The viscous force uses the molecular viscosity 'viscos' (low-Re walls), the pressure is p at the boundary face.
+!
+  implicit none
+
+  character (len = *), intent(in) :: boundary_name
+  integer :: i, ib, iface, ijp, ijb, iWall, iu
+  real(dp) :: are, nxf, nyf, nzf, vsol, dx, dy, dz, dn
+  real(dp) :: fpx, fpy, fvx, fvy, fvx_f, fvy_f, fy_f, fx_f, mz
+  real(dp), parameter :: xmom = 0.25_dp, ymom = 0.0_dp      ! moment reference point (quarter chord)
+  logical, save :: opened = .false.
+  integer, save :: unit_f = -1
+
+  fpx = 0.; fpy = 0.; fvx = 0.; fvy = 0.; mz = 0.
+  iWall = 0
+
+  do ib=1,numBoundaries
+
+    if ( bctype(ib) == 'wall' .and. bcname(ib) /= boundary_name ) then
+
+      iWall = iWall + nfaces(ib)
+
+    elseif ( bctype(ib) == 'wall' .and. bcname(ib) == boundary_name ) then
+
+      do i=1,nfaces(ib)
+
+        iface = startFace(ib) + i
+        ijp = owner(iface)
+        ijb = iBndValueStart(ib) + i
+        iWall = iWall + 1
+
+        ! Molecular viscosity at the no-slip wall (the eddy viscosity vanishes there for low-Re models)
+        vsol = viscos*srdw(iWall)
+
+        are = sqrt(arx(iface)**2+ary(iface)**2+arz(iface)**2)
+        nxf = arx(iface)/are; nyf = ary(iface)/are; nzf = arz(iface)/are
+
+        ! Pressure force of the fluid on the wall: p*A (the face area vector points out of the fluid domain)
+        fx_f = p(ijb)*arx(iface)
+        fy_f = p(ijb)*ary(iface)
+
+        ! Viscous force on the wall: tangential part of the velocity jump, times mu*|A|/dn
+        dx = u(ijp)-u(ijb); dy = v(ijp)-v(ijb); dz = w(ijp)-w(ijb)
+        dn = dx*nxf + dy*nyf + dz*nzf
+        fvx_f = vsol*( dx - dn*nxf )
+        fvy_f = vsol*( dy - dn*nyf )
+
+        fpx = fpx + fx_f; fpy = fpy + fy_f
+        fvx = fvx + fvx_f; fvy = fvy + fvy_f
+        mz = mz + (xf(iface)-xmom)*(fy_f+fvy_f) - (yf(iface)-ymom)*(fx_f+fvx_f)
+
+      end do
+
+    else
+
+      continue
+
+    endif
+
+  enddo
+
+  if ( .not. opened ) then
+    iu = 0
+    call get_unit( iu )
+    unit_f = iu
+    open( unit = unit_f, file = 'wall_force_'//trim(boundary_name)//'.dat', position = 'append' )
+    opened = .true.
+  endif
+
+  write(unit_f,'(6es17.8)') time, fpx, fpy, fvx, fvy, mz
+  flush( unit_f )
+
+end subroutine
+
+
+subroutine wall_pressure( boundary_name )
+!
+!  Purpose:
+!
+!    Logs the static pressure at all faces of a boundary (in the order of the faces of the boundary) every time the monitors
+!    are called, to 'wall_pressure_<boundary_name>.dat': one row per call, first column the time, then the face pressures.
+!    Monitors file entry:   wall_pressure   <boundary name>
+!
+  implicit none
+
+  character (len = *), intent(in) :: boundary_name
+  integer :: ib, ib0, nf, iu
+  logical, save :: opened = .false.
+  integer, save :: unit_p = -1
+
+  do ib=1,numBoundaries
+
+    if ( bcname(ib) == boundary_name ) then
+
+      ib0 = iBndValueStart(ib)
+      nf  = nfaces(ib)
+
+      if ( .not. opened ) then
+        iu = 0
+        call get_unit( iu )
+        unit_p = iu
+        open( unit = unit_p, file = 'wall_pressure_'//trim(boundary_name)//'.dat', position = 'append' )
+        opened = .true.
+      endif
+
+      write(unit_p,'(*(es14.6))') time, p(ib0+1:ib0+nf)
+      flush( unit_p )
+
+      return
+
+    endif
+
+  enddo
 
 end subroutine
 

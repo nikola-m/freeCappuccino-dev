@@ -1,0 +1,65 @@
+# dbns - quick reference
+
+## Build / run
+```sh
+make execut=bin/dbns makefile_dir=applications/dbns BUILD_DIR=build-dbns
+cd <case> && <repo>/bin/dbns [input.nml]          # default input file: dbns.nml
+```
+Case: `polyMesh/{points,faces,owner,neighbour,boundary,size,cells}`, `0/U`, `0/p`, `0/T`, namelist.
+`polyMesh/cells` (VTK cell type + 0-based node list per cell) is needed only for the VTU output.
+
+## Namelist `&dbns_input` (defaults in brackets)
+| group | parameter | meaning |
+|-------|-----------|---------|
+| case | `title` ['dbns'], `mesh_format` ['nativeMesh'] | |
+| gas | `gamma` [1.4], `Rgas` [287.058], `Prandtl` [0.72] | perfect gas |
+| viscous | `viscous` [F], `viscosity_law` ['constant' \| 'sutherland'], `mu_ref` [1.716e-5], `T_ref` [273.15], `S_suth` [110.4] | NS terms (not yet verified) |
+| flux | `flux_scheme` ['hllc' \| 'roe' \| 'ausm+' \| 'rusanov'], `entropy_fix` [0.1] | Roe entropy fix, fraction of \|u_n\|+c |
+| space | `reconstruction` ['linear' \| 'constant'] | MUSCL / 1st order |
+| | `gradient_scheme` ['gauss' \| 'lsq' \| 'wlsq'] | fC gradients |
+| | `slope_limiter` ['Venkatakrishnan' \| 'Barth-Jespersen' \| 'R3' \| 'multidimensional' \| 'none'] | fC limiters |
+| time | `time_scheme` ['rk3' \| 'euler' \| 'rk2' \| 'rk4'], `cfl` [0.5], `dt_fixed` [0 = CFL] | |
+| | `t_end` [1.0], `max_steps` [1000000] | |
+| output | `monitor_interval` [10] | line in `monitor_dbns` + stdout every N steps |
+| | `write_times` [none, up to 50] | VTU/.dat at these times (time step clipped to hit them) |
+| | `write_interval` [0] | VTU every N steps as well |
+| | `sample_patches` [none, up to 10], `sample_interval` [0] | `sample_<patch>.dat`: xf yf zf den u v w p of the owner cells, block per time `# t = ...` |
+
+## Boundary types (`polyMesh/boundary`) and the data they take from `0/`
+| bctype | uses | notes |
+|--------|------|-------|
+| `wall` | U (wall velocity), T if Dirichlet (isothermal, NS only) | slip for Euler, no-slip for NS |
+| `symmetry`, `empty` | - | `empty` = 2D front/back, exact pressure flux, not in dt |
+| `inlet` | U, p, T | full state imposed (supersonic / post-shock inflow) |
+| `outlet`, `pressure` | p | static pressure if subsonic, else extrapolation |
+| `farfield` | U, p, T | Riemann invariants; good for subsonic in/outflow and for shock tubes |
+| `transmissive` | - | zero gradient |
+For patches that take data, give the value as `Dirichlet` (uniform or nonuniform) in the `0/` files.
+
+## Output
+- `vtk/dbns_NNNNNN.vtu` + `vtk/dbns.pvd` (ParaView, with physical time): density, U, p, T, Mach.
+- `vtk/dbns_NNNNNN.dat`: `x y z den u v w p T Mach` per cell, header `# time = ... step = ...`.
+- `monitor_dbns`: step, t, dt, RMS of d(con)/dt (5 eqs), p min/max, max Mach.
+- Run in separate directories for different settings (output names do not contain the case settings).
+
+## Recipes
+```
+! shock tube, sharp:
+flux_scheme='roe'  slope_limiter='Barth-Jespersen'  time_scheme='rk3'  cfl=0.5
+! 2D/3D unstructured, smooth limiter (better on skewed cells):
+flux_scheme='hllc' gradient_scheme='lsq' slope_limiter='Venkatakrishnan'  cfl=0.6
+! very strong shocks / robustness first:
+flux_scheme='rusanov'  (or reconstruction='constant' to start)  cfl=0.4
+! 2D on a one-layer mesh: front/back patches as 'empty'
+```
+
+## Example scripts (`examples/dbns`)
+| script | does |
+|--------|------|
+| `sodShockTube/mksod.py case --nx N` | mesh, 0/, namelists `dbns-{roe,hllc,ausm}.nml` |
+| `sodShockTube/sod_check.py file.dat[:label] ... --png f.png` | exact Riemann solution, L1 errors, plot |
+| `annularShock/mkannulus.py case --option {1A,1B,1C,2A,2B,2C} [--nr 104 --ntheta 0 --flux hllc --limiter Venkatakrishnan --cfl 0.6 --tend ms]` | Volkov annular channel, R-H post-shock inlet, `case_info.txt` |
+| `annularShock/plot_fields.py case --var {den,p,Umag,Mach} --png f.png` | 2x4 contour panels at the written times |
+| `annularShock/wall_mach.py case [--thr 0.2 --win 25 --csv f.csv] --png f.png` | Mw/M0 vs l on both walls |
+| `run_validation.sh [bin] [workdir] [--quick]` | all of the above |
+| `common/hexmesh.py` | writes native polyMesh (+ `cells`) and `0/` files from a list of hexahedra |

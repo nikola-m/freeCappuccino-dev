@@ -1,0 +1,8 @@
+src/cappuccino
+src/misc
+src/mesh
+src/sparseMatrix
+src/finiteVolume/interpolation
+src/finiteVolume/fvExplicit
+src/finiteVolume/initialization
+src/io

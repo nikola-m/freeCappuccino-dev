@@ -98,6 +98,7 @@ subroutine calcuvw_assemble(pressure_implicit)
   use mhd
   use fieldManipulation, only: explDiv
   use clsvof, only: twoPhase, fst
+  use phase_change, only: phaseChange, pc_Cd
   use moving_mesh, only: vol_unsteady
   
   implicit none
@@ -231,6 +232,15 @@ subroutine calcuvw_assemble(pressure_implicit)
       su(inp) = su(inp) + fst(1,inp)*vol(inp)
       sv(inp) = sv(inp) + fst(2,inp)*vol(inp)
       sw(inp) = sw(inp) + fst(3,inp)*vol(inp)
+    endif
+
+    !
+    ! Phase change (enthalpy-porosity): Darcy sink - C (1-fl)^2/(fl^3+eps) U, implicit, switches the velocity off in the solid
+    !
+    if( phaseChange ) then
+      spu(inp) = spu(inp) + pc_Cd(inp)*vol(inp)
+      spv(inp) = spv(inp) + pc_Cd(inp)*vol(inp)
+      sp(inp)  = sp(inp)  + pc_Cd(inp)*vol(inp)
     endif
 
     !

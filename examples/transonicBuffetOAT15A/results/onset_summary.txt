@@ -1,0 +1,10 @@
+# stand-in section, M 0.73, Re_c 3e6, k-omega SST, 22 500 cells; lambda = sigma + i omega in U_inf/c (Arnoldi, --full, T = 0.99 c/U, m = 60)
+# alpha  Cl_steady  sigma_arnoldi  omega  St_c  residual  note
+3.00  0.685   unresolved  -      -      >0.1    Ritz values of the buffet branch not converged (sigma ~ -0.10 ... -0.14)
+3.50  0.802   unresolved  -      -      >0.1    sigma ~ -0.09 ... -0.11, omega 0.20-0.26 (residual 0.09-0.1)
+3.65  0.8268  -0.03576     0.2138 0.0340 3e-3    base drift 5.5e-5
+3.75  0.837*  -0.00605     0.2456 0.0391 2e-4    *base still oscillating (+-0.005 in Cl), drift 1.1e-3
+3.85  limit cycle (Cl amplitude 0.004, period 31.8 c/U, St 0.0315)   nonlinear run
+4.00  growing/saturating oscillation (Cl 0.735-0.881 at t*=120, sigma_fit = +0.0077)   nonlinear run
+5.00  limit cycle St 0.0350, Cl 0.40-1.02   nonlinear run
+# extrapolated onset: alpha_c ~ 3.77 deg

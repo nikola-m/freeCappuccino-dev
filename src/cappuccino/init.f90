@@ -28,6 +28,7 @@ subroutine init
   use TurbModelData
   use mhd
   use clsvof, only: twoPhase, clsvof_init
+  use phase_change, only: phaseChange, pc_init
   use coupled_pU, only: coupled
   use moving_mesh, only: DynamicMesh, mm_init, mm_unsupported
   use wall_distance
@@ -318,12 +319,18 @@ subroutine init
   if( twoPhase ) call clsvof_init
 
 !
+! > Phase change: liquid fraction from the initial temperature (or restart file), Darcy sink.
+!
+  if( phaseChange ) call pc_init
+
+!
 ! > Moving mesh: check of the setup, control points and RBF matrix, old coordinates and volumes. In a restarted run the mesh
 !   is moved to the time of the restart file.
 !
   if( DynamicMesh ) then
     if( coupled )   call mm_unsupported('the block-coupled p-U solver (coupled = T)')
     if( twoPhase )  call mm_unsupported('two-phase flow (twoPhase = T)')
+    if( phaseChange ) call mm_unsupported('phase change (phaseChange = T)')
     if( calcEn )    call mm_unsupported('the energy equation (calcEn = T)')
     if( calcEpot )  call mm_unsupported('magnetohydrodynamics (calcEpot = T)')
     if( lstsq .or. lstsq_qr .or. lstsq_dm .or. lstsq_fw .or. node_gauss ) &

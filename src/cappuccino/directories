@@ -5,6 +5,7 @@ src/finiteVolume/fvEqnDiscretization/Pressure
 src/finiteVolume/fvEqnDiscretization/SimpleAllSpeeds
 src/finiteVolume/fvEqnDiscretization/TwoPhase
 src/finiteVolume/fvEqnDiscretization/ScalarEqns
+src/finiteVolume/fvEqnDiscretization/PhaseChange
 src/finiteVolume/fvEqnDiscretization/TurbulenceModels
 src/finiteVolume/fvEqnDiscretization/MHD
 src/finiteVolume/interpolation

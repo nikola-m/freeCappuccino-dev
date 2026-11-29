@@ -48,7 +48,7 @@ module parameters
   ! Logicals, mostly read from simulation-input file:
   logical :: lturb,lread,lwrite,ltest   ! turbulent simulation, read restart file, write restart file, print residual of the linear solver,.,..      
   logical :: ltransient                 ! LTRANSIENT is TRUE for transient (non-stationary) simulations              
-  logical :: lasm = .false., lsgdh, lggdh, lafm      ! eddy-viscosity, algebraic stress model or LES, simple gradient or generalized gradient hypothesis, algerbaic flux model
+  logical :: lasm = .false., lsgdh, lggdh, lafm      ! algebraic stress model or LES, simple gradient or generalized gradient hypothesis, algerbaic flux model
   logical :: bdf,bdf2,bdf3,cn           ! control for the time-stepping algorithm
   logical :: simple,piso                ! control for the velocity-pressure coupling algorithm
   logical :: compressible               ! If true together with SIMPLE, then pressure based algorithm for all speeds is activated.

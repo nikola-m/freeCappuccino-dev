@@ -22,6 +22,7 @@ block_amg.f90
 updateBoundary.f90
 temperature.f90
 energy.f90
+phase_change.f90
 concentration.f90
 TurbModelData.f90
 turb_transport.f90

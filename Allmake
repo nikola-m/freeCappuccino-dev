@@ -26,3 +26,6 @@ make execut=bin/decomposition makefile_dir=applications/Decomposition LDFLAGS=-O
 #
 # Make Steady Heat Equation solver:
 #make execut=bin/steadyHeatEq makefile_dir=applications/steadyHeatEq LDFLAGS=-O2\ -Wall LDLIBS=-llapack
+#
+# Make dbns explicit density-based compressible flow solver:
+make execut=bin/dbns makefile_dir=applications/dbns BUILD_DIR=build-dbns

@@ -25,6 +25,7 @@ subroutine writefiles
   use rheology
   use mhd
   use clsvof, only: twoPhase, vof, lsf, kappa
+  use phase_change, only: phaseChange, pc_fl
   use velocity, only: calc_wall_shear
   use node_interpolation, only: interpolate_to_nodes
   use moving_mesh, only: DynamicMesh, mm_write_points
@@ -182,6 +183,8 @@ subroutine writefiles
 
   if( calcEpot ) call vtu_write_XML_scalar_field ( output_unit, 'Epot', Epot )
 
+  if( phaseChange ) call vtu_write_XML_scalar_field ( output_unit, 'fl', pc_fl )
+
   if( twoPhase ) then
     call vtu_write_XML_scalar_field ( output_unit, 'vof', vof )
     call vtu_write_XML_scalar_field ( output_unit, 'lsf', lsf )
@@ -313,6 +316,8 @@ subroutine writefiles
     if( calcEn ) call vtu_write_XML_scalar_field_boundary ( output_unit, 'Energy', t, istart, iend )
 
     if( calcEpot ) call vtu_write_XML_scalar_field_boundary ( output_unit, 'Epot', Epot, istart, iend )
+
+    if( phaseChange ) call vtu_write_XML_scalar_field_boundary ( output_unit, 'fl', pc_fl, istart, iend )
 
     if( twoPhase ) then
       call vtu_write_XML_scalar_field_boundary ( output_unit, 'vof', vof, istart, iend )

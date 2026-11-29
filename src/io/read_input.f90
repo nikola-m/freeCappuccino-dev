@@ -38,6 +38,7 @@ subroutine read_input_file
   use clsvof, only: twoPhase, cl_rho1, cl_rho2, cl_mu1, cl_mu2, cl_sigma, cl_eps, cl_band, cl_nReinit, cl_cfl, cl_fmin, &
                     cl_ab2, cl_harmonic, cl_ic, cl_inside, cl_center, cl_radius, cl_flow, cl_vel, cl_omega, cl_vcenter, &
                     cl_T, cl_inflowF
+  use phase_change, only: phaseChange, pc_Tsol, pc_Tliq, pc_cp, pc_L, pc_ks, pc_kl, pc_Amush, pc_eps, pc_maxit, pc_tolF
   use timescale, only: autotime, lenscale_option
   use moving_mesh, only: DynamicMesh, mm_motion, mm_patch, mm_amp, mm_freq, mm_vel, mm_center, mm_axis, mm_omega, &
                          mm_rbf, mm_radius, mm_epsilon
@@ -312,6 +313,16 @@ subroutine read_input_file
         cl_T, &               ! Period of the reversing vortex test.
         cl_inflowF, &         ! Volume fraction entering by open boundaries (advection tests only).
         !
+        ! Melting and solidification: enthalpy-porosity method (phase_change module)
+        !
+        phaseChange, &        ! Activate the phase change solver (it solves the temperature equation) True/False.
+        pc_Tsol, pc_Tliq, &   ! Solidus and liquidus temperature [K], equal for a pure substance.
+        pc_cp, &              ! Specific heat of both phases [J/(kg K)].
+        pc_L, &               ! Latent heat of fusion [J/kg].
+        pc_ks, pc_kl, &       ! Thermal conductivity of the solid and of the liquid [W/(m K)].
+        pc_Amush, pc_eps, &   ! Constants C and eps of the Darcy sink C (1-fl)^2/(fl^3+eps) [kg/(m3 s)], [-].
+        pc_maxit, pc_tolF, &  ! Max. no. of Newton iterations of the enthalpy equation and tolerance on the change of h.
+        !
         ! Moving (dynamic) mesh: deformation by radial basis functions (RBF), prescribed motion of the wall patches
         !
         DynamicMesh, &        ! Activate the moving mesh True/False.
@@ -348,6 +359,9 @@ subroutine read_input_file
   write(*,nml=input_parameters) ! Print the namelist variables.
   close(10)
   write(*,*)
+
+  ! Phase change: the temperature equation is solved by the phase_change module, so the temperature field has to exist.
+  if( phaseChange ) calcT = .true.
 
 
   ! Turbulent flow computation condition:
