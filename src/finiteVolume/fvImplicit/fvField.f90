@@ -21,7 +21,7 @@ contains
 ! The fvEquation derived data type (all objects from fvImplicit belong to this type.)
 !
 type, extends(volScalarField) :: fvField
-  real(dp), dimension(:,:), allocatable :: Grad ! Gradient field, eg. phi%Grad(1,inp)
+  real(dp), dimension(:,:), allocatable :: grad ! Gradient field, eg. phi%Grad(1,inp)
   real(dp), dimension(:), allocatable :: o      ! n-1 (previous) timestep value, eg. phi%o(inp)
   real(dp), dimension(:), allocatable :: oo     ! n-2 timestep value, eg. phi%oo(inp)
   real(dp), dimension(:), allocatable :: aver   ! Average value, eg. phi%aver(inp)

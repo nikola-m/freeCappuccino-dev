@@ -17,7 +17,15 @@ module dbns_fluxes
 !                 wave speeds of Davis (min/max of left/right u_n -+ c).
 !     'ausm+'   - AUSM+, M.-S. Liou, J. Comput. Phys. 129 (1996) 364-382,
 !                 alpha = 3/16, beta = 1/8, interface speed of sound from the critical speed of sound.
+!     'ausm+up' - AUSM+-up for all speeds, M.-S. Liou, J. Comput. Phys. 214 (2006) 137-170,
+!                 Kp = 0.25, Ku = 0.75, sigma = 1, cut-off Mach number = mach_floor.
 !     'rusanov' - local Lax-Friedrichs.
+!
+!   lowmach_fix = T scales the jump of the velocity vector between the face states by
+!   z = min(1, max(M_L, M_R)) before the Riemann solver is called (Thornber, Mosedale, Drikakis,
+!   Youngs & Williams, J. Comput. Phys. 227 (2008) 4873-4894). Upwind dissipation of the momentum
+!   equations then scales with |u| instead of c, which removes the O(M) pressure error of Godunov-type
+!   schemes at low Mach number; for M >= 1 nothing changes.
 !
 use types
 use dbns_parameters
@@ -27,47 +35,80 @@ implicit none
 
 private
 
-public :: inviscid_flux, physical_flux, roe_flux, hllc_flux, ausm_plus_flux, rusanov_flux
+public :: inviscid_flux, physical_flux, roe_flux, hllc_flux, ausm_plus_flux, ausm_plus_up_flux, rusanov_flux
 
 contains
 
 
-subroutine inviscid_flux(qL, qR, arx, ary, arz, flux, smax)
+subroutine inviscid_flux(qL, qR, arx, ary, arz, flux, smax, smax_pc)
 !
 ! Numerical flux through a face with area vector (arx,ary,arz) oriented from L to R.
-! smax (optional) - largest normal signal speed |u_n|+c of the two states [m/s].
+! smax    (optional) - largest normal signal speed |u_n|+c of the two states [m/s],
+! smax_pc (optional) - largest signal speed of the low-Mach preconditioned system (Turkel-type,
+!                      beta = M_r c, M_r = min(1, max(|u|/c, mach_floor, u_unsteady/c))):
+!                      0.5 [ (1+M_r^2)|u_n| + sqrt( (1-M_r^2)^2 u_n^2 + 4 M_r^2 c^2 ) ].
 !
   implicit none
 
   real(dp), intent(in) :: qL(nvar), qR(nvar)
   real(dp), intent(in) :: arx, ary, arz
   real(dp), intent(out) :: flux(nvar)
-  real(dp), intent(out), optional :: smax
+  real(dp), intent(out), optional :: smax, smax_pc
 
   real(dp) :: are, nx, ny, nz
+  real(dp) :: qLf(nvar), qRf(nvar), cL, cR, z, ua(3), du(3)
 
   are = sqrt( arx**2 + ary**2 + arz**2 )
   nx = arx/are
   ny = ary/are
   nz = arz/are
 
+  cL = sound_speed( qL(1), qL(5) )
+  cR = sound_speed( qR(1), qR(5) )
+
+  qLf = qL
+  qRf = qR
+  if ( lowmach_fix ) then
+    z = min( 1.0_dp, max( sqrt(sum(qL(2:4)**2))/cL, sqrt(sum(qR(2:4)**2))/cR ) )
+    ua = 0.5_dp*( qL(2:4) + qR(2:4) )
+    du = 0.5_dp*( qL(2:4) - qR(2:4) )
+    qLf(2:4) = ua + z*du
+    qRf(2:4) = ua - z*du
+  endif
+
   select case ( flux_scheme )
     case ( 'roe' )
-      call roe_flux( qL, qR, nx, ny, nz, flux )
+      call roe_flux( qLf, qRf, nx, ny, nz, flux )
     case ( 'ausm+' )
-      call ausm_plus_flux( qL, qR, nx, ny, nz, flux )
+      call ausm_plus_flux( qLf, qRf, nx, ny, nz, flux )
+    case ( 'ausm+up' )
+      call ausm_plus_up_flux( qLf, qRf, nx, ny, nz, flux )
     case ( 'rusanov' )
-      call rusanov_flux( qL, qR, nx, ny, nz, flux )
+      call rusanov_flux( qLf, qRf, nx, ny, nz, flux )
     case default
-      call hllc_flux( qL, qR, nx, ny, nz, flux )
+      call hllc_flux( qLf, qRf, nx, ny, nz, flux )
   end select
 
   flux = flux*are
 
   if ( present(smax) ) then
-    smax = max( abs( qL(2)*nx + qL(3)*ny + qL(4)*nz ) + sound_speed( qL(1), qL(5) ), &
-                abs( qR(2)*nx + qR(3)*ny + qR(4)*nz ) + sound_speed( qR(1), qR(5) ) )
+    smax = max( abs( qL(2)*nx + qL(3)*ny + qL(4)*nz ) + cL, &
+                abs( qR(2)*nx + qR(3)*ny + qR(4)*nz ) + cR )
   endif
+
+  if ( present(smax_pc) ) then
+    smax_pc = max( precond_speed( qL, cL ), precond_speed( qR, cR ) )
+  endif
+
+contains
+
+  real(dp) function precond_speed( q, c )
+    real(dp), intent(in) :: q(nvar), c
+    real(dp) :: un, mr2
+    un = abs( q(2)*nx + q(3)*ny + q(4)*nz )
+    mr2 = min( 1.0_dp, max( sum(q(2:4)**2)/c**2, mach_floor**2, (u_unsteady/c)**2 ) )
+    precond_speed = 0.5_dp*( (1.0_dp+mr2)*un + sqrt( ((1.0_dp-mr2)*un)**2 + 4.0_dp*mr2*c**2 ) )
+  end function
 
 end subroutine
 
@@ -281,6 +322,93 @@ pure subroutine ausm_plus_flux(qL, qR, nx, ny, nz, f)
 
   m12 = mpl + mmr
   p12 = ppl*qL(5) + pmr*qR(5)
+
+  if ( m12 >= 0.0_dp ) then
+    mflux = a12*m12*qL(1)
+    f(1) = mflux
+    f(2) = mflux*qL(2)
+    f(3) = mflux*qL(3)
+    f(4) = mflux*qL(4)
+    f(5) = mflux*HL
+  else
+    mflux = a12*m12*qR(1)
+    f(1) = mflux
+    f(2) = mflux*qR(2)
+    f(3) = mflux*qR(3)
+    f(4) = mflux*qR(4)
+    f(5) = mflux*HR
+  endif
+
+  f(2) = f(2) + p12*nx
+  f(3) = f(3) + p12*ny
+  f(4) = f(4) + p12*nz
+
+end subroutine
+
+
+pure subroutine ausm_plus_up_flux(qL, qR, nx, ny, nz, f)
+!
+! AUSM+-up (Liou 2006), all-speed version of AUSM+:
+!   a_1/2 as in AUSM+, M_L,R = u_nL,R/a_1/2, Mbar^2 = (u_nL^2+u_nR^2)/(2 a_1/2^2),
+!   M_o^2 = min(1, max(Mbar^2, M_co^2)), f_a = M_o (2 - M_o), M_co = max(mach_floor, u_unsteady/a_1/2),
+!   i.e. the same reference Mach number as the preconditioner (Liou 2006, sec. 3.3); without preconditioning
+!   M_o = f_a = 1 (the scaled dissipation is unstable with acoustic explicit time steps),
+!   m_1/2 = M4+(M_L) + M4-(M_R) - Kp/f_a max(1 - sigma Mbar^2, 0) (p_R - p_L)/(den_1/2 a_1/2^2),
+!   p_1/2 = P5+(M_L) p_L + P5-(M_R) p_R - Ku P5+ P5- (den_L+den_R) f_a a_1/2 (u_nR - u_nL),
+!   alpha = 3/16 (-4 + 5 f_a^2), beta = 1/8, Kp = 0.25, Ku = 0.75, sigma = 1.
+!
+  implicit none
+  real(dp), intent(in) :: qL(nvar), qR(nvar), nx, ny, nz
+  real(dp), intent(out) :: f(nvar)
+
+  real(dp), parameter :: beta = 1.0_dp/8.0_dp, Kp = 0.25_dp, Ku = 0.75_dp, sigma = 1.0_dp
+
+  real(dp) :: HL, HR, unL, unR, csL, csR, aL, aR, a12, ML, MR, Mbar2, Mo2, Mo, fa, alpha
+  real(dp) :: mpl, mmr, ppl, pmr, m12, p12, mflux, den12
+
+  HL = total_enthalpy(qL)
+  HR = total_enthalpy(qR)
+  unL = qL(2)*nx + qL(3)*ny + qL(4)*nz
+  unR = qR(2)*nx + qR(3)*ny + qR(4)*nz
+
+  csL = sqrt( 2.0_dp*(gamma-1.0_dp)/(gamma+1.0_dp)*HL )
+  csR = sqrt( 2.0_dp*(gamma-1.0_dp)/(gamma+1.0_dp)*HR )
+  aL = csL**2/max( csL, unL )
+  aR = csR**2/max( csR, -unR )
+  a12 = min( aL, aR )
+
+  ML = unL/a12
+  MR = unR/a12
+
+  Mbar2 = 0.5_dp*( unL**2 + unR**2 )/a12**2
+  if ( preconditioning ) then
+    Mo2 = min( 1.0_dp, max( Mbar2, mach_floor**2, (u_unsteady/a12)**2 ) )
+  else
+    Mo2 = 1.0_dp     ! no preconditioning: acoustic time steps, unscaled dissipation (f_a = 1)
+  endif
+  Mo = sqrt(Mo2)
+  fa = Mo*( 2.0_dp - Mo )
+  alpha = 3.0_dp/16.0_dp*( -4.0_dp + 5.0_dp*fa**2 )
+  den12 = 0.5_dp*( qL(1) + qR(1) )
+
+  if ( abs(ML) >= 1.0_dp ) then
+    mpl = 0.5_dp*( ML + abs(ML) )
+    ppl = 0.5_dp*( 1.0_dp + sign(1.0_dp,ML) )
+  else
+    mpl = 0.25_dp*(ML+1.0_dp)**2 + beta*(ML**2-1.0_dp)**2
+    ppl = 0.25_dp*(ML+1.0_dp)**2*(2.0_dp-ML) + alpha*ML*(ML**2-1.0_dp)**2
+  endif
+
+  if ( abs(MR) >= 1.0_dp ) then
+    mmr = 0.5_dp*( MR - abs(MR) )
+    pmr = 0.5_dp*( 1.0_dp - sign(1.0_dp,MR) )
+  else
+    mmr = -0.25_dp*(MR-1.0_dp)**2 - beta*(MR**2-1.0_dp)**2
+    pmr = 0.25_dp*(MR-1.0_dp)**2*(2.0_dp+MR) - alpha*MR*(MR**2-1.0_dp)**2
+  endif
+
+  m12 = mpl + mmr - Kp/fa*max( 1.0_dp - sigma*Mbar2, 0.0_dp )*( qR(5) - qL(5) )/( den12*a12**2 )
+  p12 = ppl*qL(5) + pmr*qR(5) - Ku*ppl*pmr*( qL(1) + qR(1) )*fa*a12*( unR - unL )
 
   if ( m12 >= 0.0_dp ) then
     mflux = a12*m12*qL(1)

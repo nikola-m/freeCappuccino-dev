@@ -8,7 +8,8 @@ module dbns_residual
 !     1. recovers the primitive fields den,u,v,w,p,T in the cells,
 !     2. fills the ghost states in the boundary positions of the field arrays (dbns_boundary),
 !     3. computes limited gradients of den,u,v,w,p with the freeCappuccino 'gradients' module
-!        (Gauss or least squares + Barth-Jespersen/Venkatakrishnan/... limiter),
+!        (Gauss or least squares + face-based Barth-Jespersen/Venkatakrishnan/Michalak limiter,
+!        bounds include the ghost cells),
 !        and, for Navier-Stokes, unlimited gradients of u,v,w,T,
 !     4. loops over inner faces (owner ijp / neighbour ijn) and boundary faces (owner ijp / ghost ijb):
 !          - linear (MUSCL) reconstruction of the primitive states to the face centre,
@@ -20,7 +21,8 @@ module dbns_residual
 !
 use types
 use geometry
-use gradients, only: grad
+use gradients, only: grad, slope_limiter_face_based
+use dbns_sgs, only: compute_sgs_viscosity
 use dbns_parameters
 use dbns_physics
 use dbns_fluxes, only: inviscid_flux
@@ -45,12 +47,18 @@ subroutine update_primitive_fields
   integer :: inp, ib, i, iface, ijp, ijb
   real(dp) :: q(nvar), qg(nvar)
 
+  !--------------------------------------------------------------------------
+  ! Convert conservative states to primitive states.
+  !--------------------------------------------------------------------------
   do inp = 1, numCells
     q = prim_from_con( con(:,inp) )
     call prim_to_fields( inp, q )
     T(inp) = temperature( q(1), q(5) )
   enddo
 
+  !--------------------------------------------------------------------------
+  ! Boundary ghost states.
+  !--------------------------------------------------------------------------
   do ib = 1, numBoundaries
     do i = 1, nfaces(ib)
       iface = startFace(ib) + i
@@ -69,7 +77,10 @@ end subroutine
 subroutine field_gradient(phi, dPhidxi, limiter)
 !
 ! Gradient of a cell + ghost field with the fC gradients module. The fC routines expect face values in the
-! boundary positions, so the ghost values are replaced by the face averages 0.5*(phi_P + phi_ghost).
+! boundary positions, so the ghost values are replaced by the face averages 0.5*(phi_P + phi_ghost): Gauss uses
+! them as face values, (W)LSQ as the value at the face centroid, which for a linear field is the same as using the
+! ghost value at the point-reflected centre 2 r_f - r_P. The limiter is the face-based one (no CSR pattern):
+! bounds over face neighbours and ghost cells, limiting at the face centroids of inner and boundary faces.
 !
   implicit none
   real(dp), dimension(numTotal), intent(in) :: phi
@@ -85,7 +96,9 @@ subroutine field_gradient(phi, dPhidxi, limiter)
     phiw(ijb) = 0.5_dp*( phi(owner(iface)) + phi(ijb) )
   enddo
 
-  call grad( phiw, dPhidxi, trim(gradient_scheme), limiter )
+  call grad( phiw, dPhidxi, trim(gradient_scheme) )
+
+  call slope_limiter_face_based( phi, dPhidxi, limiter, ghost_bounds=limiter_ghosts, venkat_K=venkat_K )
 
 end subroutine
 
@@ -99,7 +112,7 @@ subroutine compute_residual
   integer :: iface, ijp, ijn, ijb, ib, i
   logical :: linear
   real(dp) :: qP(nvar), qN(nvar), qL(nvar), qR(nvar), flux(nvar), fvis(nvar)
-  real(dp) :: smax, are, nu_eff, dist
+  real(dp) :: smax, smax_pc, are, nu_eff, dist
 
   linear = ( reconstruction == 'linear' )
 
@@ -109,9 +122,11 @@ subroutine compute_residual
   call update_primitive_fields
 
   !
-  ! > Gradients
+  ! > Gradients.
+  ! > Gradients are needed for second-order convection and for viscous fluxes.
+  ! > Gradient limiters are also applied if slope_limiter/='none'
   !
-  if ( linear ) then
+  if ( linear ) then ! gradients needed for convection
     call field_gradient( den, dDendxi, slope_limiter )
     call field_gradient( u,   dUdxi,   slope_limiter )
     call field_gradient( v,   dVdxi,   slope_limiter )
@@ -119,27 +134,30 @@ subroutine compute_residual
     call field_gradient( p,   dPdxi,   slope_limiter )
   endif
 
-  if ( viscous ) then
+  if ( viscous ) then ! gradients needed for vicous fluxes
     call field_gradient( u, dUdxiv, 'none' )
     call field_gradient( v, dVdxiv, 'none' )
     call field_gradient( w, dWdxiv, 'none' )
     call field_gradient( T, dTdxi,  'none' )
+    if ( sgs_model /= 'none' ) call compute_sgs_viscosity
   endif
 
   res = 0.0_dp
   specrad = 0.0_dp
+  specrad_pc = 0.0_dp
 
   !
-  ! > Inner faces
+  ! > Face flux loop: Inner faces
   !
   do iface = 1, numInnerFaces
 
     ijp = owner(iface)
     ijn = neighbour(iface)
 
-    qP = fields_to_prim(ijp)
-    qN = fields_to_prim(ijn)
+    qP = fields_to_prim(ijp)  
+    qN = fields_to_prim(ijn)  
 
+    ! > Reconsruction. Left state from owner cell. Right state from neighbour cell.
     if ( linear ) then
       call reconstruct( ijp, qP, xf(iface), yf(iface), zf(iface), qL )
       call reconstruct( ijn, qN, xf(iface), yf(iface), zf(iface), qR )
@@ -148,22 +166,34 @@ subroutine compute_residual
       qR = qN
     endif
 
-    call inviscid_flux( qL, qR, arx(iface), ary(iface), arz(iface), flux, smax )
+    ! > Inviscid Convective Flux.
+    call inviscid_flux( qL, qR, arx(iface), ary(iface), arz(iface), flux, smax, smax_pc )
 
     are = sqrt( arx(iface)**2 + ary(iface)**2 + arz(iface)**2 )
 
+    ! > Viscous flux.
     if ( viscous ) then
       dist = sqrt( (xc(ijn)-xc(ijp))**2 + (yc(ijn)-yc(ijp))**2 + (zc(ijn)-zc(ijp))**2 )
+      ! Viscous flux for inner faces
       call viscous_flux_inner( iface, ijp, ijn, fvis, nu_eff )
+      ! Viscous flux accumulation
       flux = flux - fvis
       smax = smax + 2.0_dp*nu_eff/dist
+      smax_pc = smax_pc + 2.0_dp*nu_eff/dist
     endif
 
+    ! > Accumulate finite-volume residual.
+    ! Face area vector points from owner to neighbour.
+    ! Owner sees outward flux +Ftotal, neighbour sees outward flux -Ftotal.
+    ! Residual is negative outward flux.
     res(:,ijp) = res(:,ijp) - flux
     res(:,ijn) = res(:,ijn) + flux
 
+    ! Spectral radius computation
     specrad(ijp) = specrad(ijp) + smax*are
     specrad(ijn) = specrad(ijn) + smax*are
+    specrad_pc(ijp) = specrad_pc(ijp) + smax_pc*are
+    specrad_pc(ijn) = specrad_pc(ijn) + smax_pc*are
 
   enddo
 
@@ -196,7 +226,7 @@ subroutine compute_residual
       ! Riemann problem between the reconstructed face state and its boundary image
       call boundary_state( ib, iface, ijb-numCells, qL, qR )
 
-      call inviscid_flux( qL, qR, arx(iface), ary(iface), arz(iface), flux, smax )
+      call inviscid_flux( qL, qR, arx(iface), ary(iface), arz(iface), flux, smax, smax_pc )
 
       are = sqrt( arx(iface)**2 + ary(iface)**2 + arz(iface)**2 )
 
@@ -204,10 +234,16 @@ subroutine compute_residual
         call viscous_flux_boundary( iface, ijp, ijb, fvis, nu_eff, dist )
         flux = flux - fvis
         smax = smax + 2.0_dp*nu_eff/dist
+        smax_pc = smax_pc + 2.0_dp*nu_eff/dist
+      smax_pc = smax_pc + 2.0_dp*nu_eff/dist
       endif
 
+      ! Accumulation to owner
       res(:,ijp) = res(:,ijp) - flux
+
+      ! Spectral radius computaton
       specrad(ijp) = specrad(ijp) + smax*are
+      specrad_pc(ijp) = specrad_pc(ijp) + smax_pc*are
 
     enddo
 
@@ -282,7 +318,7 @@ subroutine viscous_flux_inner(iface, ijp, ijn, fvis, nu_eff)
   integer, intent(in) :: iface, ijp, ijn
   real(dp), intent(out) :: fvis(nvar), nu_eff
 
-  real(dp) :: lam, e(3), dpn, gu(3), gv(3), gw(3), gT(3), uf, vf, wf, Tf, denf, mu, kc
+  real(dp) :: lam, e(3), dpn, gu(3), gv(3), gw(3), gT(3), uf, vf, wf, Tf, denf, mu, kc, mut
 
   lam = facint(iface)
   e = [ xc(ijn)-xc(ijp), yc(ijn)-yc(ijp), zc(ijn)-zc(ijp) ]
@@ -307,10 +343,15 @@ subroutine viscous_flux_inner(iface, ijp, ijn, fvis, nu_eff)
 
   mu = dynamic_viscosity(Tf)
   kc = thermal_conductivity(mu)
+  if ( sgs_model /= 'none' ) then
+    mut = (1.0_dp-lam)*mu_t(ijp) + lam*mu_t(ijn)
+    mu = mu + mut
+    kc = kc + mut*cp_gas/Pr_t
+  endif
 
   call stress_flux( mu, kc, gu, gv, gw, gT, uf, vf, wf, arx(iface), ary(iface), arz(iface), fvis )
 
-  nu_eff = max( 4.0_dp/3.0_dp, gamma/Prandtl )*mu/denf
+  nu_eff = max( 4.0_dp/3.0_dp, gamma*kc/(mu*cp_gas) )*mu/denf
 
 end subroutine
 
@@ -343,10 +384,15 @@ subroutine viscous_flux_boundary(iface, ijp, ijb, fvis, nu_eff, dn)
 
   mu = dynamic_viscosity(Tf)
   kc = thermal_conductivity(mu)
+  if ( sgs_model /= 'none' ) then
+    ! mu_t(ijb) is the face value of the eddy viscosity (0 at walls), see dbns_sgs
+    mu = mu + mu_t(ijb)
+    kc = kc + mu_t(ijb)*cp_gas/Pr_t
+  endif
 
   call stress_flux( mu, kc, gu, gv, gw, gT, uf, vf, wf, arx(iface), ary(iface), arz(iface), fvis )
 
-  nu_eff = max( 4.0_dp/3.0_dp, gamma/Prandtl )*mu/denf
+  nu_eff = max( 4.0_dp/3.0_dp, gamma*kc/(mu*cp_gas) )*mu/denf
   dn = 2.0_dp*dn   ! distance owner centre - ghost centre, used in the viscous time-step limit
 
 end subroutine

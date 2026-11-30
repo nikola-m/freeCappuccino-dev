@@ -23,6 +23,7 @@ module dbns_boundary
 !   empty           2D front/back planes: as symmetry (their flux is the exact pressure flux, see dbns_residual).
 !   inlet           supersonic or "reservoir" inflow: the full reference state (den from p,T; U) is imposed,
 !                   unless the interior flow leaves the domain supersonically (then extrapolation).
+!   subsonicInlet   U and T from 0/U, 0/T, static pressure extrapolated from the interior (subsonic inflow).
 !   outlet,pressure subsonic: static pressure from 0/p, other variables extrapolated; supersonic: extrapolation.
 !   farfield        characteristic (Riemann invariant) condition with the reference state as free stream.
 !   transmissive    zero-gradient extrapolation of all variables.
@@ -44,8 +45,11 @@ contains
 
 subroutine boundary_state(ib, iface, ibf, qi, qg)
 !
-! ib    - boundary region,  iface - global face index,  ibf - boundary face number (iface-numInnerFaces)
-! qi    - interior primitive state,  qg - ghost primitive state.
+! ib    - boundary region,  
+! iface - global face index,  
+! ibf - boundary face number (iface-numInnerFaces)
+! qi    - interior primitive state,  
+! qg - ghost primitive state.
 !
   implicit none
 
@@ -104,6 +108,13 @@ subroutine boundary_state(ib, iface, ibf, qi, qg)
       qg = qbnd(:,ibf)
     endif
 
+  case ( 'subsonicInlet' )
+
+    ! U and T prescribed, static pressure from the interior (one outgoing characteristic)
+    qg = qbnd(:,ibf)
+    qg(5) = qi(5)
+    qg(1) = qi(5)/( Rgas*Tbnd(ibf) )
+
   case ( 'outlet', 'pressure' )
 
     ci = sound_speed( qi(1), qi(5) )
@@ -131,7 +142,8 @@ end subroutine
 pure subroutine farfield_state(qi, qinf, nx, ny, nz, qg)
 !
 ! Characteristic far-field condition based on the 1D Riemann invariants normal to the boundary:
-!   R+ = un_i + 2 c_i/(gamma-1) (from the interior),  R- = un_inf - 2 c_inf/(gamma-1) (from outside),
+!   R+ = un_i + 2 c_i/(gamma-1) (from the interior),  
+!   R- = un_inf - 2 c_inf/(gamma-1) (from outside),
 ! entropy and tangential velocity from upstream. Supersonic in/outflow: free stream / extrapolation.
 !
   implicit none

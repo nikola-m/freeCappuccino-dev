@@ -13,7 +13,7 @@
 #  Thanks for using freeCappuccino.
 #
 # Make 'cappuccino' CFD solver:
-make execut=bin/cappuccino makefile_dir=src/cappuccino LDFLAGS=-O3\ -cpp -DLIS -DLAPACK -Wall LDLIBS=-llapack -llis -fopenmp
+make execut=bin/cappuccino makefile_dir=src/cappuccino BUILD_DIR=build BIN_DIR=bin
 #
 # Make Field Operations test:
 make execut=test/testFieldOperations/testFieldOperations makefile_dir=test/testFieldOperations LDFLAGS=-O2\ -cpp -Wall -DLAPACK LDLIBS=-llapack
@@ -29,3 +29,6 @@ make execut=bin/decomposition makefile_dir=applications/Decomposition LDFLAGS=-O
 #
 # Make dbns explicit density-based compressible flow solver:
 make execut=bin/dbns makefile_dir=applications/dbns BUILD_DIR=build-dbns
+#
+# Make elasticity: block-coupled finite volume solver for linear elasticity:
+make execut=bin/elasticity makefile_dir=applications/blockCoupledElasticity BUILD_DIR=build-elasticity

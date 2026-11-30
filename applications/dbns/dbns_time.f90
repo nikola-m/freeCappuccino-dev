@@ -69,12 +69,23 @@ subroutine advance_one_step(dt, dt_max)
 
   select case ( time_scheme )
 
+  !--------------------------------------------------------------------------
+  ! Forward Euler:
+  !
+  !   U^{n+1} = U^n + dt * RHS(U^n)
+  !--------------------------------------------------------------------------
   case ( 'euler' )
 
     do inp = 1, numCells
       con(:,inp) = con0(:,inp) + dt/vol(inp)*res(:,inp)
     enddo
 
+  !--------------------------------------------------------------------------
+  ! 2nd-order explicit Runge-Kutta:
+  !
+  !   U1      = U^n + dt RHS(U^n)
+  !   U^{n+1} = 0.5 (U^n + U1 + dt RHS(U1))
+  !--------------------------------------------------------------------------
   case ( 'rk2' )
 
     do inp = 1, numCells
@@ -85,6 +96,15 @@ subroutine advance_one_step(dt, dt_max)
       con(:,inp) = 0.5_dp*( con0(:,inp) + con(:,inp) + dt/vol(inp)*res(:,inp) )
     enddo
 
+  !--------------------------------------------------------------------------
+  ! 3rd-order TVD Runge-Kutta, SSPRK3:
+  !
+  !   U1 = U^n + dt RHS(U^n)
+  !
+  !   U2 = 3/4 U^n + 1/4 U1 + 1/4 dt RHS(U1)
+  !
+  !   U^{n+1} = 1/3 U^n + 2/3 U2 + 2/3 dt RHS(U2)
+  !--------------------------------------------------------------------------
   case ( 'rk3' )
 
     do inp = 1, numCells
@@ -99,6 +119,9 @@ subroutine advance_one_step(dt, dt_max)
       con(:,inp) = 1.0_dp/3.0_dp*con0(:,inp) + 2.0_dp/3.0_dp*( con(:,inp) + dt/vol(inp)*res(:,inp) )
     enddo
 
+  !--------------------------------------------------------------------------
+  ! Classic 4th-order Runge-Kutta.
+  !--------------------------------------------------------------------------
   case ( 'rk4' )
 
     ! k1

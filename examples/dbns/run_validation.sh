@@ -7,6 +7,9 @@
 # 2. Shock diffraction in a 90-degree annular channel (Volkov), options 1A, 1B, 1C:
 #    density/pressure snapshots (Volkov Figs 10/11) and wall shock Mach number Mw/M0 (Fig 12)
 #    (about 1 min per option on one core; --quick runs 1B only)
+# 3. Low Mach: steady lid-driven cavity Re 100, 32x32, M = 0.01, preconditioned AUSM+-up, against Ghia et al.;
+#    restart check (explicit Sod, continued at t = 0.1, must be bitwise identical)
+#    (the NACA 0012 and flat-plate cases of lowMach/ are not included: about 1.5 h and 7 min)
 # Python 3 with numpy and matplotlib is needed for the case generators and the post-processing.
 set -e
 BIN=${1:-$(cd "$(dirname "$0")/../.." && pwd)/bin/dbns}
@@ -36,4 +39,18 @@ for o in $OPTS; do
   python3 "$HERE/annularShock/plot_fields.py" ann$o --var den --png ann${o}_den.png > /dev/null
   python3 "$HERE/annularShock/plot_fields.py" ann$o --var p   --png ann${o}_p.png   > /dev/null
 done
+echo "== 3. Low Mach cavity (M = 0.01, Re 100)"
+rm -rf cav
+python3 "$HERE/lowMach/mkcavity.py" cav --nx 32 --M 0.01 > /dev/null
+( cd cav && $BIN dbns.nml > log 2>&1 )
+grep "steady state\|finished" cav/log || true
+python3 "$HERE/lowMach/cavity_check.py" cav/vtk/$(ls cav/vtk | grep "\.dat$" | sort | tail -n 1):M0.01 --png cav.png
+
+echo "== 4. Restart (Sod, Roe, restart at t = 0.1)"
+rm -rf rst; python3 "$HERE/sodShockTube/mksod.py" rst --nx 200 > /dev/null
+( cd rst && sed -i 's/^  write_times = .*/  write_times = 0.1, 0.2/' dbns-roe.nml && $BIN dbns-roe.nml > log1 2>&1 \
+  && cp vtk/$(ls vtk | grep '\.dat$' | sort | tail -n 1) full.dat \
+  && sed -i 's/^  t_end = .*/  t_end = 0.1/' dbns-roe.nml && rm -f restart_dbns && $BIN dbns-roe.nml > log2 2>&1 \
+  && sed -i 's/^  t_end = .*/  t_end = 0.2/; s|^/$|  restart = .true.\n/|' dbns-roe.nml && $BIN dbns-roe.nml > log3 2>&1 \
+  && cmp full.dat vtk/$(ls vtk | grep '\.dat$' | sort | tail -n 1) && echo "restart: identical" )
 echo "figures in $WORK"

@@ -41,23 +41,56 @@ real(dp) :: mu_ref  = 1.716e-5_dp   ! constant viscosity, or Sutherland referenc
 real(dp) :: T_ref   = 273.15_dp     ! Sutherland reference temperature
 real(dp) :: S_suth  = 110.4_dp      ! Sutherland constant
 
+! Subgrid-scale model (LES): 'none', 'smagorinsky', 'wale', 'sigma', 'vreman'
+character(len=12) :: sgs_model = 'none'
+real(dp) :: C_sgs = -1.0_dp         ! model constant (<0: model default: Smagorinsky 0.17, WALE 0.325, sigma 1.35, Vreman 0.0681)
+real(dp) :: Pr_t = 0.9_dp           ! turbulent Prandtl number (k_t = mu_t cp / Pr_t)
+
 !
 ! > Spatial discretization
 !
-character(len=12) :: flux_scheme = 'hllc'            ! 'roe', 'hllc', 'ausm+', 'rusanov'
+character(len=12) :: flux_scheme = 'hllc'            ! 'roe', 'hllc', 'ausm+', 'ausm+up', 'rusanov'
+logical  :: lowmach_fix = .false.                    ! Thornber et al. (2008) velocity-jump scaling of the face states
+                                                     ! (any flux): correct pressure scaling for M -> 0
 real(dp) :: entropy_fix = 0.1_dp                     ! Harten entropy fix for Roe, fraction of (|un|+c)
 character(len=12) :: reconstruction = 'linear'       ! 'linear' (2nd order, MUSCL) or 'constant' (1st order)
 character(len=20) :: gradient_scheme = 'gauss'       ! 'gauss', 'lsq', 'wlsq' (fC gradients module)
-character(len=20) :: slope_limiter = 'Venkatakrishnan'  ! fC limiters: 'Barth-Jespersen', 'Venkatakrishnan', 'R3', 'multidimensional', 'none'
+character(len=20) :: slope_limiter = 'Venkatakrishnan'  ! face-based fC limiters: 'Barth-Jespersen', 'Venkatakrishnan', 'Michalak', 'none'
+real(dp) :: venkat_K = 0.01_dp                           ! Venkatakrishnan eps^2 = K^3 (vol/vol_tot) range^2
+logical :: limiter_ghosts = .true.                       ! ghost-cell values enter the limiter bounds
 
 !
 ! > Time integration
 !
-character(len=12) :: time_scheme = 'rk3'   ! 'euler', 'rk2', 'rk3' (SSP, Shu-Osher), 'rk4'
+character(len=12) :: time_scheme = 'rk3'   ! explicit: 'euler', 'rk2', 'rk3' (SSP, Shu-Osher), 'rk4'
+                                           ! implicit in physical time: 'dual' (BDF1/2 + pseudo-time iterations)
+                                           ! steady: 'steady' (pseudo-time iterations only, local time step)
 real(dp) :: cfl = 0.5_dp                   ! Courant number for the adaptive global time step
 real(dp) :: dt_fixed = 0.0_dp              ! >0: fixed time step instead of CFL-based one
 real(dp) :: t_end = 1.0_dp                 ! End time
-integer  :: max_steps = 1000000            ! Maximum number of time steps
+integer  :: max_steps = 1000000            ! Maximum number of time steps (steady: pseudo-time iterations)
+
+! Dual time stepping / pseudo-time iterations (time_scheme = 'dual' or 'steady')
+integer  :: bdf_order = 2                  ! 'dual': physical time BDF1 or BDF2 (variable step)
+integer  :: inner_iterations = 50          ! 'dual': max pseudo-time iterations per physical step
+real(dp) :: inner_tolerance = 1.0e-3_dp    ! 'dual': stop when the residual has dropped by this factor
+real(dp) :: pseudo_cfl = 1.5_dp            ! CFL number of the 4-stage pseudo-time scheme
+logical  :: local_dtau = .true.            ! local (per cell) pseudo time step
+real(dp) :: steady_tolerance = 1.0e-8_dp   ! 'steady': stop when the residual has dropped by this factor
+
+! Low-Mach preconditioning of the pseudo-time derivative (dual/steady only)
+logical  :: preconditioning = .false.
+real(dp) :: mach_floor = 0.1_dp            ! lower bound of the reference Mach number (about the free-stream Mach);
+                                           ! also the cut-off Mach number of 'ausm+up'
+
+! Derived (set by dbns_dualtime): velocity scale of the physical time step, L_ref/(pi dt), used as a lower
+! bound of the reference velocity of the preconditioner in dual time stepping (unsteady preconditioning,
+! Venkateswaran & Merkle 1995): M_r = min(1, max(|u|/c, mach_floor, u_unsteady/c)).
+real(dp) :: u_unsteady = 0.0_dp
+
+! Restart
+logical  :: restart = .false.              ! start from restart_file
+character(len=80) :: restart_file = 'restart_dbns'   ! written together with every solution output
 
 !
 ! > Output
@@ -79,8 +112,11 @@ character(len=40) :: input_file = 'dbns.nml'
 
 namelist /dbns_input/ title, mesh_format, &
                       gamma, Rgas, Prandtl, viscous, viscosity_law, mu_ref, T_ref, S_suth, &
-                      flux_scheme, entropy_fix, reconstruction, gradient_scheme, slope_limiter, &
+                      flux_scheme, entropy_fix, reconstruction, gradient_scheme, slope_limiter, venkat_K, limiter_ghosts, &
+                      lowmach_fix, sgs_model, C_sgs, Pr_t, &
                       time_scheme, cfl, dt_fixed, t_end, max_steps, &
+                      bdf_order, inner_iterations, inner_tolerance, pseudo_cfl, local_dtau, steady_tolerance, &
+                      preconditioning, mach_floor, restart, restart_file, &
                       monitor_interval, write_interval, write_times, &
                       sample_patches, sample_interval
 
@@ -128,23 +164,60 @@ subroutine read_dbns_input
   enddo
 
   select case ( flux_scheme )
-    case ( 'roe', 'hllc', 'ausm+', 'rusanov' )
+    case ( 'roe', 'hllc', 'ausm+', 'ausm+up', 'rusanov' )
     case default
-      write(*,'(a)') "  dbns: unknown flux_scheme '"//trim(flux_scheme)//"' (roe, hllc, ausm+, rusanov)"
+      write(*,'(a)') "  dbns: unknown flux_scheme '"//trim(flux_scheme)//"' (roe, hllc, ausm+, ausm+up, rusanov)"
       stop
   end select
 
   select case ( time_scheme )
-    case ( 'euler', 'rk2', 'rk3', 'rk4' )
+    case ( 'euler', 'rk2', 'rk3', 'rk4', 'steady' )
+    case ( 'dual' )
+      if ( dt_fixed <= 0.0_dp ) then
+        write(*,'(a)') "  dbns: time_scheme = 'dual' needs the physical time step dt_fixed > 0"
+        stop
+      endif
     case default
-      write(*,'(a)') "  dbns: unknown time_scheme '"//trim(time_scheme)//"' (euler, rk2, rk3, rk4)"
+      write(*,'(a)') "  dbns: unknown time_scheme '"//trim(time_scheme)//"' (euler, rk2, rk3, rk4, dual, steady)"
       stop
   end select
+
+  if ( preconditioning .and. .not. any( time_scheme == ['dual  ', 'steady'] ) ) then
+    write(*,'(a)') "  dbns: preconditioning changes the time derivative: use it with time_scheme = 'dual' or 'steady'"
+    stop
+  endif
+  mach_floor = min( max( mach_floor, 1.0e-6_dp ), 1.0_dp )
+
+  select case ( sgs_model )
+    case ( 'none', 'smagorinsky', 'wale', 'sigma', 'vreman' )
+    case default
+      write(*,'(a)') "  dbns: unknown sgs_model '"//trim(sgs_model)//"' (none, smagorinsky, wale, sigma, vreman)"
+      stop
+  end select
+  if ( sgs_model /= 'none' .and. .not. viscous ) then
+    write(*,'(a)') "  dbns: sgs_model needs viscous = .true."
+    stop
+  endif
+  if ( C_sgs < 0.0_dp ) then
+    select case ( sgs_model )
+      case ( 'smagorinsky' ); C_sgs = 0.17_dp
+      case ( 'wale' );        C_sgs = 0.325_dp
+      case ( 'sigma' );       C_sgs = 1.35_dp
+      case ( 'vreman' );      C_sgs = 0.0681_dp
+    end select
+  endif
 
   select case ( gradient_scheme )
     case ( 'gauss', 'lsq', 'wlsq' )
     case default
       write(*,'(a)') "  dbns: unknown gradient_scheme '"//trim(gradient_scheme)//"' (gauss, lsq, wlsq)"
+      stop
+  end select
+
+  select case ( slope_limiter )
+    case ( 'Barth-Jespersen', 'Venkatakrishnan', 'Michalak', 'none' )
+    case default
+      write(*,'(a)') "  dbns: unknown slope_limiter '"//trim(slope_limiter)//"' (Barth-Jespersen, Venkatakrishnan, Michalak, none)"
       stop
   end select
 
@@ -167,6 +240,13 @@ subroutine read_dbns_input
   write(*,'(4x,a,es12.5)') 't_end           = ', t_end
   write(*,'(4x,a,2f10.4)') 'gamma, Rgas     = ', gamma, Rgas
   write(*,'(4x,a,l2)')     'viscous         = ', viscous
+  if ( sgs_model /= 'none' ) write(*,'(4x,a,a,a,f7.4)') 'sgs_model       = ', trim(sgs_model), ', C = ', C_sgs
+  if ( any( time_scheme == ['dual  ', 'steady'] ) ) then
+    write(*,'(4x,a,f8.3,a,l2)')  'pseudo_cfl      = ', pseudo_cfl, ',  local_dtau = ', local_dtau
+    write(*,'(4x,a,l2,a,f8.4)')  'preconditioning = ', preconditioning, ',  mach_floor = ', mach_floor
+  endif
+  if ( lowmach_fix ) write(*,'(4x,a)') 'lowmach_fix     = T'
+  if ( restart ) write(*,'(4x,a,a)') 'restart from    = ', trim(restart_file)
   write(*,'(a)') ' '
 
 end subroutine

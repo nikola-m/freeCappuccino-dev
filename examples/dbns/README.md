@@ -1,24 +1,28 @@
 # dbns - explicit density-based solver for compressible flow
 
-`dbns` is a stand-alone freeCappuccino application (`applications/dbns`) for unsteady compressible flow of a perfect gas.
+`dbns` is a stand-alone freeCappuccino application (`applications/dbns`) for compressible flow of a perfect gas.
 It is a port of the `dbns3d` solver by Nikola Mirkov: explicit Runge-Kutta in time, MUSCL reconstruction of primitive variables,
-approximate Riemann solvers at the faces, ghost-cell boundary conditions. The hard-coded mesh, I/O and gradient/limiter
-code of `dbns3d` are replaced by the freeCappuccino infrastructure; nothing in `src/` is changed.
+approximate Riemann solvers at the faces, ghost-cell boundary conditions; dual time stepping and steady pseudo-time
+iterations with low-Mach preconditioning; restart files; algebraic SGS models. The hard-coded mesh, I/O and gradient/limiter
+code of `dbns3d` are replaced by the freeCappuccino infrastructure. The only change in `src/` is the new face-based slope
+limiter `slope_limiter_face_based` in `gradients.f90` (no CSR matrix needed, ghost values in the bounds).
 
 | part | file (`applications/dbns/`) | what |
 |------|------|------|
 | driver | `dbns.f90` | program `dbns`: input, mesh, initial fields, time loop, output |
 | input | `dbns_parameters.f90` | namelist `dbns_input`, state-vector layout `ieq_den .. ieq_en` |
 | gas | `dbns_physics.f90` | `prim_from_con`, `con_from_prim`, sound speed, enthalpy, viscosity law |
-| fluxes | `dbns_fluxes.f90` | `inviscid_flux`: Roe (Harten fix), HLLC, AUSM+, Rusanov |
+| fluxes | `dbns_fluxes.f90` | `inviscid_flux`: Roe (Harten fix), HLLC, AUSM+, AUSM+-up, Rusanov; Thornber low-Mach fix |
 | fields | `dbns_fields.f90` | `den,u,v,w,p,T` (size `numTotal`), gradients, `con`, `res` |
 | BCs | `dbns_boundary.f90` | `boundary_state`: ghost state for wall, symmetry, empty, inlet, outlet, pressure, farfield, transmissive |
 | residual | `dbns_residual.f90` | reconstruction -> fluxes -> residual, viscous fluxes, spectral radius |
+| SGS | `dbns_sgs.f90` | Smagorinsky, WALE, sigma, Vreman eddy viscosity |
 | time | `dbns_time.f90` | Euler, SSP-RK2, SSP-RK3, RK4, CFL time step |
-| output | `dbns_output.f90` | monitor, VTU/PVD + ASCII `.dat`, wall sampling |
+| dual time | `dbns_dualtime.f90` | BDF1/BDF2 dual time stepping, steady pseudo-time iterations, low-Mach preconditioner |
+| output | `dbns_output.f90` | monitor, VTU/PVD + ASCII `.dat`, wall sampling, restart file |
 
-Reused from freeCappuccino: `geometry` (`read_mesh`, native polyMesh), `gradients` (Gauss/LSQ/WLSQ, all limiters),
-`sparse_matrix` (CSR, needed by the limiters), `field_initialization` (0/U, 0/p, 0/T), `output` (VTU writer), `utils`.
+Reused from freeCappuccino: `geometry` (`read_mesh`, native polyMesh), `gradients` (Gauss/LSQ/WLSQ, face-based limiters),
+`field_initialization` (0/U, 0/p, 0/T), `output` (VTU writer), `utils`.
 Documents: `TECHNICAL_DESCRIPTION.md` (method, equations, design), `QUICK_REFERENCE.md` (input, BCs, recipes).
 
 ## Build and run
@@ -42,14 +46,18 @@ L1 errors against the exact solution (`sod_check.py`, Toro ch. 4; p* = 0.303130,
 
 | flux | L1 den | L1 u | L1 p |
 |------|--------|------|------|
-| Roe   | 4.11e-3 | 7.42e-3 | 3.05e-3 |
-| HLLC  | 4.20e-3 | 7.65e-3 | 3.14e-3 |
-| AUSM+ | 3.81e-3 | 6.95e-3 | 2.75e-3 |
-| Rusanov | 5.27e-3 | 8.88e-3 | 3.75e-3 |
+| Roe   | 2.29e-3 | 4.33e-3 | 1.51e-3 |
+| HLLC  | 2.51e-3 | 4.64e-3 | 1.67e-3 |
+| AUSM+ | 2.06e-3 | 4.13e-3 | 1.22e-3 |
+| AUSM+-up | 2.79e-3 | 5.44e-3 | 2.02e-3 |
+| Rusanov | 3.49e-3 | 5.71e-3 | 2.34e-3 |
 | Roe, 1st order (`reconstruction = 'constant'`) | 1.31e-2 | 2.32e-2 | 1.13e-2 |
-| HLLC, LSQ + Venkatakrishnan, RK4 | 2.96e-3 | 5.42e-3 | 2.03e-3 |
 
-No overshoots at the shock or contact; the expansion has no entropy glitch. Cost about 1.9 us per cell per RK3 step (gfortran -O3, one core).
+With the face-based limiter (bounds include the ghosts, extrapolation to face centroids) the errors are 40-45 % lower than
+with the former CSR-based fC limiter (Roe 4.11e-3 / 7.42e-3 / 3.05e-3). Roe: Venkatakrishnan 2.79e-3, Michalak 2.36e-3 in density.
+Total variation of density 0.891 against 0.875 for the exact solution (plateau ripples of about 2e-4). Dual time stepping
+(BDF2, dt = 0.002, acoustic CFL 0.76, 8 sub-iterations per step) gives L1 den 2.25e-3.
+Cost about 2.1 us per cell per RK3 step (gfortran -O3, one core).
 
 ## Case 2: shock propagation in an annular channel (`annularShock/`)
 Reproduces Volkov et al., *Fluids* 2025, 10, 295 ("Shock Wave Propagation", project files): a plane shock of Mach M0 enters a
@@ -83,3 +91,65 @@ the paper, so the Mach stem and slip line are more smeared. For channel 2 (Fig 1
 minimum about 0.65 M0 followed by a sharp rise near l = 3 when the triple point reaches the inner wall) dbns gives the same
 outer curve and the same jump at l = 3.1, with a shallower inner minimum (0.72). The outer-wall maximum comes out 5-10 % above the paper's
 "about 1.3"; the trend with M0 (higher outer maximum, lower inner minimum) is the same.
+
+## Case 3: low Mach number (`lowMach/`)
+Steady and unsteady low-Mach flows with `time_scheme = 'steady' | 'dual'` and `preconditioning = T`.
+
+**Lid-driven cavity**, Re = 100, isothermal walls (with adiabatic walls the lid keeps heating the cavity and there is no steady
+state), 32 x 32 cells, non-dimensional (rho = U_lid = R = 1):
+```sh
+python3 lowMach/mkcavity.py cav --nx 32 --M 0.01            # --flux ausm+up (default) | roe --lowmach-fix, --no-precond
+cd cav && ../bin/dbns && python3 ../lowMach/cavity_check.py vtk/dbns_006023.dat --png cav.png
+```
+| M | flux | iterations to 1e-7 | max \|u - Ghia\| | max \|v - Ghia\| | (rho_max - rho_min)/rho |
+|---|------|------|------|------|------|
+| 0.1   | AUSM+-up | 6024 | 0.0037 | 0.0052 | 2.5e-2 |
+| 0.01  | AUSM+-up | 6023 | 0.0034 | 0.0056 | 2.5e-4 |
+| 0.001 | AUSM+-up | 6024 | 0.0034 | 0.0056 | 2.5e-6 |
+| 0.01, 0.001 | Roe + `lowmach_fix` | 6023 | 0.0044 | 0.0066 | |
+
+Convergence does not depend on the Mach number and the density variation scales with M^2 (incompressible limit). Roe
+without the fix diverges with preconditioning; without preconditioning it stalls at 9e-7 after 9000 iterations.
+Unsteady (impulsive lid, M = 0.1, `dual`, BDF2, Roe + fix): velocity within 0.4-6e-3 U_lid (rms) of explicit RK3 at t = 0.5, 1, 2;
+65 sub-iterations per step at dt = 0.02 (100 at 0.04, 36 at 0.01). At M = 0.1 dual time is slower than explicit RK3
+(14-20 s against 6.7 s); its advantage grows as M decreases.
+
+**NACA 0012**, Re = 5000, alpha = 0, M = 0.02, O-grid of `coupledPU/mkairfoil.py` (far field R = 20 c, first cell 1e-3 c),
+velocity inlet + pressure outlet far field as in the coupled pressure-based runs, preconditioned steady iterations, AUSM+-up.
+The O-grid's fan of rays behind the trailing edge (non-orthogonality 60 deg, aspect ratio 400) makes unlimited linear
+reconstruction diverge during the impulsive start (with any flux and with LSQ gradients), so the run is done in two stages:
+Venkatakrishnan limiter to convergence, then restart with `slope_limiter = 'none'` (stable from the converged state):
+```sh
+python3 lowMach/mkairfoil_dbns.py naca --nt 201 --nr 96 --M 0.02 --Re 5000
+cd naca && ../bin/dbns                                    # limited, 1e-6 after about 25000 iterations
+sed -i "s/^  slope_limiter = .*/  slope_limiter = 'none'/; s/max_steps = .*/max_steps = 60000/; s|^/$|  restart = .true.\n/|" dbns.nml
+../bin/dbns && python3 ../lowMach/airfoil_forces.py . --png cp.png
+```
+| mesh | scheme | Cd | pressure | friction |
+|------|--------|----|----------|----------|
+| 121 x 56 | Roe + `lowmach_fix`, limited | 0.0625 | 0.0237 | 0.0389 (Cp/Cf oscillate odd-even for x/c > 0.75) |
+| 121 x 56 | AUSM+-up, limited | 0.0653 | 0.0254 | 0.0399 |
+| 121 x 56 | AUSM+-up, unlimited | 0.0636 | 0.0242 | 0.0394 |
+| 201 x 96 | AUSM+-up, limited | 0.0618 | 0.0232 | 0.0386 |
+| 201 x 96 | AUSM+-up, unlimited | **0.0576** | 0.0209 | 0.0367 |
+| 201 x 96 | fC coupled pressure-based, all-speeds and incompressible (`coupledPU/README.md`) | 0.05568 | | |
+
+dbns is 3.5 % above the pressure-based solvers on the 201 x 96 mesh; the limiter alone adds 7 % there, so the limited result
+is not usable for drag. Roe + `lowmach_fix` converges only to 1e-3 and gives an odd-even mode in the thick aft boundary layer
+(the Thornber scaling removes most of the velocity dissipation); AUSM+-up (whose pressure diffusion couples p and u) is smooth
+and converges to 1e-6, but needs `pseudo_cfl = 0.7` (1.5 diverges). The `farfield` boundary condition diverged with
+preconditioning at M = 0.02 (it works at M = 0.1). About 12 iterations/s on 19 k cells (one core).
+
+**Flat plate** (viscous check): Re_L = 1e4, M = 0.1, 100 x 48 cells (80 on the plate, first cell 5e-4), AUSM+-up, unlimited,
+preconditioned, `subsonicInlet` + `pressure`:
+```sh
+python3 lowMach/mkplate.py plate && cd plate && ../bin/dbns && python3 ../lowMach/plate_check.py . --png cf.png
+```
+Cf within +0.5 % (mean) / 2.1 % (max) of Blasius 0.664/sqrt(Re_x) for 0.1 <= x <= 0.9; plate drag +3.2 % above 1.328/sqrt(Re_L)
+(of which +1.7 % is the 2.326/Re_L correction of the leading-edge region). 30400 iterations to 1e-6, 7 min.
+
+**Restart**: `restart = T` continues from `restart_dbns`; explicit (Sod, restart at t = 0.1) and dual-time (cavity, restart at t = 1)
+continuations are bitwise identical to uninterrupted runs.
+
+**SGS** (smoke test only, not validated): cavity Re = 1e4, M = 0.3, RK3, 400 steps, each model runs without NaN with mu_t >= 0;
+max mu_t/mu = 9.2 (Smagorinsky), 0.68 (Vreman), 0.44 (WALE), 2e-6 (sigma: vanishes for 2D flow, as designed).

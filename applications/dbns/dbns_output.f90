@@ -6,7 +6,8 @@ module dbns_output
 !       in vtk/dbns.pvd with their physical times,
 !     - plain-text cell data vtk/dbns_<step>.dat (x y z den u v w p T Mach) for post-processing scripts,
 !     - monitor file (step, time, dt, residual norms, extrema),
-!     - sampling of boundary patches: owner-cell values along chosen patches (sample_<patch>.dat).
+!     - sampling of boundary patches: owner-cell values along chosen patches (sample_<patch>.dat),
+!     - restart file (binary stream): written together with every solution output, read with restart = T.
 !
 use types
 use geometry
@@ -30,22 +31,35 @@ contains
 
 
 subroutine open_monitor
+! New monitor file, or append to the existing one when the run is a restart.
   implicit none
   call get_unit( monitor_unit )
-  open( unit=monitor_unit, file='monitor_dbns' )
-  write( monitor_unit, '(a)' ) '# '//trim(title)
-  write( monitor_unit, '(a)' ) '#  step   time            dt              L2(dden/dt)     L2(dmx/dt)      L2(dmy/dt)'// &
-                               '      L2(dmz/dt)      L2(dE/dt)       min(p)          max(p)          max(Mach)'
+  if ( restart ) then
+    open( unit=monitor_unit, file='monitor_dbns', position='append' )
+    write( monitor_unit, '(a)' ) '# restart from '//trim(restart_file)
+  else
+    open( unit=monitor_unit, file='monitor_dbns' )
+    write( monitor_unit, '(a)' ) '# '//trim(title)
+    write( monitor_unit, '(a)' ) '#  step   time            dt              L2(dden/dt)     L2(dmx/dt)      L2(dmy/dt)'// &
+                                 '      L2(dmz/dt)      L2(dE/dt)       min(p)          max(p)          max(Mach)'// &
+                                 '       inner its  pseudo residual'
+  endif
 end subroutine
 
 
-subroutine write_monitor(itime, time, dt)
+subroutine write_monitor(itime, time, dt, ninner, rres)
 !
 ! Residual norms are the RMS of the time derivative over the last step, (con^{n+1}-con^n)/dt.
+! ninner, rres (optional): pseudo-time iterations of the step and the relative pseudo-time residual.
 !
   implicit none
   integer, intent(in) :: itime
   real(dp), intent(in) :: time, dt
+  integer, intent(in), optional :: ninner
+  real(dp), intent(in), optional :: rres
+
+  integer :: nin
+  real(dp) :: rr
 
   integer :: inp, iv
   real(dp) :: rnorm(nvar), mach_max
@@ -60,12 +74,23 @@ subroutine write_monitor(itime, time, dt)
   enddo
   rnorm = sqrt( rnorm/numCells )
 
-  write( monitor_unit, '(i8,1x,10(es15.7,1x))' ) itime, time, dt, rnorm, minval(p(1:numCells)), &
-                                                maxval(p(1:numCells)), mach_max
+  nin = 0
+  rr = 0.0_dp
+  if ( present(ninner) ) nin = ninner
+  if ( present(rres) ) rr = rres
+
+  write( monitor_unit, '(i8,1x,10(es15.7,1x),i6,1x,es15.7)' ) itime, time, dt, rnorm, minval(p(1:numCells)), &
+                                                maxval(p(1:numCells)), mach_max, nin, rr
   flush( monitor_unit )
 
-  write(*,'(2x,a,i8,a,es12.5,a,es11.4,a,es11.4,a,2es11.4)') 'step ', itime, '  t = ', time, '  dt = ', dt, &
+  if ( present(rres) ) then
+    write(*,'(2x,a,i8,a,es12.5,a,es11.4,a,es11.4,a,i4,a,es10.3,a,2es11.4)') 'step ', itime, '  t = ', time, &
+        '  dt = ', dt, '  L2(dden/dt) = ', rnorm(1), '  inner = ', nin, '  res = ', rr, &
+        '  p min/max = ', minval(p(1:numCells)), maxval(p(1:numCells))
+  else
+    write(*,'(2x,a,i8,a,es12.5,a,es11.4,a,es11.4,a,2es11.4)') 'step ', itime, '  t = ', time, '  dt = ', dt, &
         '  L2(dden/dt) = ', rnorm(1), '  p min/max = ', minval(p(1:numCells)), maxval(p(1:numCells))
+  endif
 
 end subroutine
 
@@ -99,6 +124,7 @@ subroutine write_solution(itime, time)
   call vtu_write_XML_scalar_field( ounit, 'p', p(1:numCells) )
   call vtu_write_XML_scalar_field( ounit, 'T', T(1:numCells) )
   call vtu_write_XML_scalar_field( ounit, 'Mach', mach )
+  if ( sgs_model /= 'none' ) call vtu_write_XML_scalar_field( ounit, 'mu_t', mu_t(1:numCells) )
   call vtu_write_XML_meshdata( ounit )
   close( ounit )
 
@@ -186,6 +212,71 @@ subroutine clear_samples
     open( unit=sunit, file='sample_'//trim(sample_patches(k))//'.dat', status='replace', iostat=ios )
     if ( ios == 0 ) close( sunit )
   enddo
+end subroutine
+
+
+
+subroutine write_restart(itime, time, dt_old, nold, rnorm_ref)
+!
+! Binary (stream) restart file restart_file: everything needed to continue the run exactly -
+! step, time, conservative solution, time level n-1 and step size of the dual time stepping,
+! reference residual of a steady run, and the list of written outputs (for vtk/dbns.pvd).
+!
+  implicit none
+  integer, intent(in)  :: itime, nold
+  real(dp), intent(in) :: time, dt_old, rnorm_ref
+
+  integer :: runit
+
+  call get_unit( runit )
+  open( unit=runit, file=trim(restart_file), form='unformatted', access='stream', status='replace' )
+  write( runit ) 'dbns-restart-v1 '
+  write( runit ) numCells, nvar, itime, nold, noutputs
+  write( runit ) time, dt_old, rnorm_ref
+  write( runit ) con
+  write( runit ) con_nm1
+  write( runit ) output_time(1:noutputs), output_file(1:noutputs)
+  close( runit )
+
+end subroutine
+
+
+subroutine read_restart(itime, time, dt_old, nold, rnorm_ref)
+!
+! Reads restart_file written by write_restart (same mesh required).
+!
+  implicit none
+  integer, intent(out)  :: itime, nold
+  real(dp), intent(out) :: time, dt_old, rnorm_ref
+
+  integer :: runit, ios, nc, nv
+  character(len=16) :: magic
+
+  call get_unit( runit )
+  open( unit=runit, file=trim(restart_file), form='unformatted', access='stream', status='old', iostat=ios )
+  if ( ios /= 0 ) then
+    write(*,'(a)') '  dbns: cannot open restart file '//trim(restart_file)
+    stop
+  endif
+  read( runit ) magic
+  if ( magic /= 'dbns-restart-v1 ' ) then
+    write(*,'(a)') '  dbns: '//trim(restart_file)//' is not a dbns restart file'
+    stop
+  endif
+  read( runit ) nc, nv, itime, nold, noutputs
+  if ( nc /= numCells .or. nv /= nvar ) then
+    write(*,'(a,i0,a,i0)') '  dbns: restart file is for ', nc, ' cells, the mesh has ', numCells
+    stop
+  endif
+  noutputs = min( noutputs, size(output_time) )
+  read( runit ) time, dt_old, rnorm_ref
+  read( runit ) con
+  read( runit ) con_nm1
+  read( runit ) output_time(1:noutputs), output_file(1:noutputs)
+  close( runit )
+
+  write(*,'(a,i0,a,es14.6)') '  dbns: restarted from '//trim(restart_file)//' at step ', itime, ', t = ', time
+
 end subroutine
 
 end module dbns_output

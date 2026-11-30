@@ -38,6 +38,14 @@ real(dp), dimension(:,:), allocatable :: res     ! residual  R = -sum_f F_f.S_f 
 
 ! Sum over cell faces of (spectral radius)*(face area) - for the explicit time step [numCells]
 real(dp), dimension(:), allocatable :: specrad
+! Same with the signal speeds of the low-Mach preconditioned system (pseudo-time step) [numCells]
+real(dp), dimension(:), allocatable :: specrad_pc
+
+! Dual time stepping: solution at time level n-1, pseudo-time residual [nvar,numCells]
+real(dp), dimension(:,:), allocatable :: con_nm1, gres
+
+! Subgrid-scale eddy viscosity [numTotal] (ghost positions: wall -> 0, else copy of the owner)
+real(dp), dimension(:), allocatable :: mu_t
 
 ! Reference boundary states (primitive) from the 0/ files, and wall temperature [.,numBoundaryFaces]
 real(dp), dimension(:,:), allocatable :: qbnd
@@ -57,7 +65,8 @@ subroutine allocate_dbns_fields
   allocate( dDendxi(3,numTotal), dUdxi(3,numTotal), dVdxi(3,numTotal), dWdxi(3,numTotal), dPdxi(3,numTotal) )
   allocate( dUdxiv(3,numTotal), dVdxiv(3,numTotal), dWdxiv(3,numTotal), dTdxi(3,numTotal) )
   allocate( con(nvar,numCells), con0(nvar,numCells), res(nvar,numCells), conk(nvar,numCells) )
-  allocate( specrad(numCells) )
+  allocate( specrad(numCells), specrad_pc(numCells) )
+  allocate( con_nm1(nvar,numCells), gres(nvar,numCells), mu_t(numTotal) )
   allocate( qbnd(nvar,numBoundaryFaces), Tbnd(numBoundaryFaces), isothermal(numBoundaries) )
   allocate( phiw(numTotal) )
 
@@ -65,7 +74,8 @@ subroutine allocate_dbns_fields
   dDendxi = 0.0_dp; dUdxi = 0.0_dp; dVdxi = 0.0_dp; dWdxi = 0.0_dp; dPdxi = 0.0_dp
   dUdxiv = 0.0_dp; dVdxiv = 0.0_dp; dWdxiv = 0.0_dp; dTdxi = 0.0_dp
   con = 0.0_dp; con0 = 0.0_dp; res = 0.0_dp; conk = 0.0_dp
-  specrad = 0.0_dp
+  specrad = 0.0_dp; specrad_pc = 0.0_dp
+  con_nm1 = 0.0_dp; gres = 0.0_dp; mu_t = 0.0_dp
   qbnd = 0.0_dp; Tbnd = 0.0_dp; isothermal = .false.
   phiw = 0.0_dp
 

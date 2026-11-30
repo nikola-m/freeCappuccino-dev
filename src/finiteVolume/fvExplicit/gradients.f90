@@ -38,6 +38,7 @@ private
 
 public :: lstsq, lstsq_qr, lstsq_dm, lstsq_fw, gauss, node_gauss, limiter
 public :: grad, grad_gauss, grad_gauss_corrected, sngrad, create_lsq_grad_matrix
+public :: slope_limiter_face_based
 
 
 
@@ -692,6 +693,159 @@ subroutine slope_limiter_multidimensional(phi, dPhidxi)
   enddo
 
   deallocate(phimax,phimin)
+
+end subroutine
+
+
+
+!***********************************************************************
+!
+subroutine slope_limiter_face_based(phi, dPhidxi, option_limiter, ghost_bounds, venkat_K)
+!
+!***********************************************************************
+!
+!  Slope limiters written as face loops, without the CSR sparsity pattern
+!  (ia, ja, diag), so they can be used by solvers that never build a matrix
+!  (e.g. the explicit density-based solver applications/dbns).
+!
+!  1. Bounds: phi_max/phi_min over the cell and its face neighbours, found
+!     with one loop over inner faces (owner <-> neighbour) and, if
+!     ghost_bounds (default .true.), one loop over boundary faces using the
+!     boundary slot phi(numCells+ib). In the usual fC fields the slot holds
+!     the face value, in dbns the ghost-cell state; both are legitimate
+!     neighbour values, and taking them into account keeps the limiter from
+!     clipping physical extrema that sit at the boundary (wall pressure peaks,
+!     inflow states).
+!  2. Limiting: the unlimited change from the centre to every face CENTROID,
+!     d2 = grad(phi)_P . (r_f - r_P), on inner and boundary faces, is compared
+!     with the allowed change d1 = phi_max-phi_P (d2>0) or phi_min-phi_P (d2<0);
+!     the cell factor is the minimum over its faces.
+!
+!  option_limiter:
+!    'Barth-Jespersen'  psi = min(1, d1/d2)                 Barth & Jespersen, AIAA-89-0366
+!    'Venkatakrishnan'  psi = (d1^2+eps2+2d1d2)/(d1^2+2d2^2+d1d2+eps2), AIAA-93-0880,
+!                       eps2 = K^3 (vol/vol_total) (phi_max_global-phi_min_global)^2 (as in
+!                       slope_limiter_Venkatakrishnan), K = venkat_K (default 0.01)
+!    'Michalak'         smooth Barth-Jespersen, y = d1/d2, y_t = 1.5:
+!                       psi = y + (3-2y_t)/y_t^2 y^2 + (y_t-2)/y_t^3 y^3 for y < y_t, 1 otherwise
+!                       Michalak & Ollivier-Gooch, J. Comput. Phys. 228 (2009) 2397
+!    'none'             nothing
+!
+!***********************************************************************
+!
+  implicit none
+
+  real(dp), dimension(numTotal), intent(in) :: phi
+  real(dp), dimension(3,numTotal), intent(inout) :: dPhidxi
+  character(len=*), intent(in) :: option_limiter
+  logical, intent(in), optional :: ghost_bounds
+  real(dp), intent(in), optional :: venkat_K
+
+  real(dp), parameter :: yt = 1.5_dp
+  real(dp), dimension(:), allocatable :: phimax, phimin, psi
+  logical :: use_ghosts
+  integer :: ilim, iface, i, ijp, ijn, ijb
+  real(dp) :: K, range, voltot, tol, d2
+
+  select case ( option_limiter )
+    case ( 'Barth-Jespersen' );  ilim = 1
+    case ( 'Venkatakrishnan' );  ilim = 2
+    case ( 'Michalak' );         ilim = 3
+    case default;                return       ! 'none', 'no-limit'
+  end select
+
+  use_ghosts = .true.
+  if ( present(ghost_bounds) ) use_ghosts = ghost_bounds
+  K = 0.01_dp
+  if ( present(venkat_K) ) K = venkat_K
+
+  allocate( phimax(numCells), phimin(numCells), psi(numCells) )
+
+  ! 1. Local bounds with face loops
+  phimax = phi(1:numCells)
+  phimin = phi(1:numCells)
+
+  do iface = 1, numInnerFaces
+    ijp = owner(iface)
+    ijn = neighbour(iface)
+    phimax(ijp) = max( phimax(ijp), phi(ijn) )
+    phimin(ijp) = min( phimin(ijp), phi(ijn) )
+    phimax(ijn) = max( phimax(ijn), phi(ijp) )
+    phimin(ijn) = min( phimin(ijn), phi(ijp) )
+  enddo
+
+  if ( use_ghosts ) then
+    do i = 1, numBoundaryFaces
+      iface = numInnerFaces + i
+      ijp = owner(iface)
+      ijb = numCells + i
+      phimax(ijp) = max( phimax(ijp), phi(ijb) )
+      phimin(ijp) = min( phimin(ijp), phi(ijb) )
+    enddo
+  endif
+
+  range = maxval(phimax) - minval(phimin)
+  if ( range <= 0.0_dp ) then         ! uniform field
+    deallocate( phimax, phimin, psi )
+    return
+  endif
+  tol = 1.0e-12_dp*range               ! |d2| below this: no limiting from that face
+  voltot = sum( vol(1:numCells) )
+
+  ! 2. Limiter factor = min over faces
+  psi = 1.0_dp
+
+  do iface = 1, numInnerFaces
+    ijp = owner(iface)
+    ijn = neighbour(iface)
+
+    d2 = dPhidxi(1,ijp)*(xf(iface)-xc(ijp)) + dPhidxi(2,ijp)*(yf(iface)-yc(ijp)) + dPhidxi(3,ijp)*(zf(iface)-zc(ijp))
+    psi(ijp) = min( psi(ijp), face_psi( ijp, d2 ) )
+
+    d2 = dPhidxi(1,ijn)*(xf(iface)-xc(ijn)) + dPhidxi(2,ijn)*(yf(iface)-yc(ijn)) + dPhidxi(3,ijn)*(zf(iface)-zc(ijn))
+    psi(ijn) = min( psi(ijn), face_psi( ijn, d2 ) )
+  enddo
+
+  do i = 1, numBoundaryFaces
+    iface = numInnerFaces + i
+    ijp = owner(iface)
+    d2 = dPhidxi(1,ijp)*(xf(iface)-xc(ijp)) + dPhidxi(2,ijp)*(yf(iface)-yc(ijp)) + dPhidxi(3,ijp)*(zf(iface)-zc(ijp))
+    psi(ijp) = min( psi(ijp), face_psi( ijp, d2 ) )
+  enddo
+
+  do i = 1, numCells
+    dPhidxi(:,i) = psi(i)*dPhidxi(:,i)
+  enddo
+
+  deallocate( phimax, phimin, psi )
+
+contains
+
+  real(dp) function face_psi( ic, dd2 )
+    integer, intent(in)  :: ic
+    real(dp), intent(in) :: dd2
+    real(dp) :: dd1, y, eps2
+
+    face_psi = 1.0_dp
+    if ( abs(dd2) <= tol ) return
+
+    if ( dd2 > 0.0_dp ) then
+      dd1 = phimax(ic) - phi(ic)
+    else
+      dd1 = phimin(ic) - phi(ic)
+    endif
+
+    select case ( ilim )
+      case ( 1 ) ! 'Barth-Jespersen'
+        face_psi = min( 1.0_dp, dd1/dd2 )
+      case ( 2 ) ! 'Venkatakrishnan'
+        eps2 = (K**3) * ( vol(ic)/voltot ) * range**2
+        face_psi = ( dd1*dd1 + eps2 + 2.0_dp*dd1*dd2 ) / ( dd1*dd1 + 2.0_dp*dd2*dd2 + dd1*dd2 + eps2 )
+      case ( 3 ) ! 'Michalak' 
+        y = dd1/dd2
+        if ( y < yt ) face_psi = y + (3.0_dp-2.0_dp*yt)/yt**2*y**2 + (yt-2.0_dp)/yt**3*y**3
+    end select
+  end function
 
 end subroutine
 

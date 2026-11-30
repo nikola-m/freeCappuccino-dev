@@ -13,13 +13,19 @@ Case: `polyMesh/{points,faces,owner,neighbour,boundary,size,cells}`, `0/U`, `0/p
 |-------|-----------|---------|
 | case | `title` ['dbns'], `mesh_format` ['nativeMesh'] | |
 | gas | `gamma` [1.4], `Rgas` [287.058], `Prandtl` [0.72] | perfect gas |
-| viscous | `viscous` [F], `viscosity_law` ['constant' \| 'sutherland'], `mu_ref` [1.716e-5], `T_ref` [273.15], `S_suth` [110.4] | NS terms (not yet verified) |
-| flux | `flux_scheme` ['hllc' \| 'roe' \| 'ausm+' \| 'rusanov'], `entropy_fix` [0.1] | Roe entropy fix, fraction of \|u_n\|+c |
+| viscous | `viscous` [F], `viscosity_law` ['constant' \| 'sutherland'], `mu_ref` [1.716e-5], `T_ref` [273.15], `S_suth` [110.4] | NS terms |
+| SGS | `sgs_model` ['none' \| 'smagorinsky' \| 'wale' \| 'sigma' \| 'vreman'], `C_sgs` [-1 = model default], `Pr_t` [0.9] | algebraic eddy viscosity, needs `viscous` |
+| flux | `flux_scheme` ['hllc' \| 'roe' \| 'ausm+' \| 'ausm+up' \| 'rusanov'], `entropy_fix` [0.1] | Roe entropy fix, fraction of \|u_n\|+c |
+| | `lowmach_fix` [F] | Thornber velocity-jump scaling (low-Mach accuracy of roe/hllc) |
 | space | `reconstruction` ['linear' \| 'constant'] | MUSCL / 1st order |
 | | `gradient_scheme` ['gauss' \| 'lsq' \| 'wlsq'] | fC gradients |
-| | `slope_limiter` ['Venkatakrishnan' \| 'Barth-Jespersen' \| 'R3' \| 'multidimensional' \| 'none'] | fC limiters |
-| time | `time_scheme` ['rk3' \| 'euler' \| 'rk2' \| 'rk4'], `cfl` [0.5], `dt_fixed` [0 = CFL] | |
-| | `t_end` [1.0], `max_steps` [1000000] | |
+| | `slope_limiter` ['Venkatakrishnan' \| 'Barth-Jespersen' \| 'Michalak' \| 'none'], `venkat_K` [0.01], `limiter_ghosts` [T] | face-based limiters (no CSR) |
+| time | `time_scheme` ['rk3' \| 'euler' \| 'rk2' \| 'rk4' \| 'dual' \| 'steady'], `cfl` [0.5], `dt_fixed` [0 = CFL; required for 'dual'] | |
+| | `t_end` [1.0], `max_steps` [1000000] | steady: max pseudo iterations |
+| dual/steady | `bdf_order` [2], `inner_iterations` [50], `inner_tolerance` [1e-3] | dual: sub-iterations per step |
+| | `pseudo_cfl` [1.5], `local_dtau` [T], `steady_tolerance` [1e-8] | 4-stage pseudo-time scheme |
+| | `preconditioning` [F], `mach_floor` [0.1] | low-Mach preconditioner, M_r >= mach_floor (about M_inf) |
+| restart | `restart` [F], `restart_file` ['restart_dbns'] | written with every solution output and at the end |
 | output | `monitor_interval` [10] | line in `monitor_dbns` + stdout every N steps |
 | | `write_times` [none, up to 50] | VTU/.dat at these times (time step clipped to hit them) |
 | | `write_interval` [0] | VTU every N steps as well |
@@ -31,15 +37,18 @@ Case: `polyMesh/{points,faces,owner,neighbour,boundary,size,cells}`, `0/U`, `0/p
 | `wall` | U (wall velocity), T if Dirichlet (isothermal, NS only) | slip for Euler, no-slip for NS |
 | `symmetry`, `empty` | - | `empty` = 2D front/back, exact pressure flux, not in dt |
 | `inlet` | U, p, T | full state imposed (supersonic / post-shock inflow) |
+| `subsonicInlet` | U, T | subsonic inflow, p extrapolated |
 | `outlet`, `pressure` | p | static pressure if subsonic, else extrapolation |
-| `farfield` | U, p, T | Riemann invariants; good for subsonic in/outflow and for shock tubes |
+| `farfield` | U, p, T | Riemann invariants; good for subsonic in/outflow and for shock tubes; not with preconditioning at M << 0.1 |
 | `transmissive` | - | zero gradient |
 For patches that take data, give the value as `Dirichlet` (uniform or nonuniform) in the `0/` files.
 
 ## Output
-- `vtk/dbns_NNNNNN.vtu` + `vtk/dbns.pvd` (ParaView, with physical time): density, U, p, T, Mach.
+- `vtk/dbns_NNNNNN.vtu` + `vtk/dbns.pvd` (ParaView, with physical time): density, U, p, T, Mach (+ mu_t with SGS).
+- `restart_dbns`: binary restart, rewritten at every output.
 - `vtk/dbns_NNNNNN.dat`: `x y z den u v w p T Mach` per cell, header `# time = ... step = ...`.
-- `monitor_dbns`: step, t, dt, RMS of d(con)/dt (5 eqs), p min/max, max Mach.
+- `monitor_dbns`: step, t, dt, RMS of d(con)/dt (5 eqs), p min/max, max Mach, inner iterations, pseudo residual (dual: last/first;
+  steady: residual / running maximum). Appended to on restart.
 - Run in separate directories for different settings (output names do not contain the case settings).
 
 ## Recipes
@@ -51,6 +60,13 @@ flux_scheme='hllc' gradient_scheme='lsq' slope_limiter='Venkatakrishnan'  cfl=0.
 ! very strong shocks / robustness first:
 flux_scheme='rusanov'  (or reconstruction='constant' to start)  cfl=0.4
 ! 2D on a one-layer mesh: front/back patches as 'empty'
+! steady low-Mach flow (any M <= 0.3):
+time_scheme='steady' preconditioning=.true. mach_floor=M_inf  flux_scheme='ausm+up'  (or 'roe' + lowmach_fix=.true.)  pseudo_cfl=1.5
+! unsteady low-Mach flow, dt >> acoustic time step:
+time_scheme='dual' dt_fixed=... preconditioning=.true. flux_scheme='roe' lowmach_fix=.true. inner_tolerance=1e-3
+! continue a run:
+restart=.true.   (t_end / max_steps can be raised; numerics may be changed, e.g. switch the limiter off)
+! LES smoke: viscous=.true. sgs_model='wale'  (3D mesh; sigma and WALE vanish in 2D)
 ```
 
 ## Example scripts (`examples/dbns`)
@@ -63,3 +79,10 @@ flux_scheme='rusanov'  (or reconstruction='constant' to start)  cfl=0.4
 | `annularShock/wall_mach.py case [--thr 0.2 --win 25 --csv f.csv] --png f.png` | Mw/M0 vs l on both walls |
 | `run_validation.sh [bin] [workdir] [--quick]` | all of the above |
 | `common/hexmesh.py` | writes native polyMesh (+ `cells`) and `0/` files from a list of hexahedra |
+| `common/compare_fields.py a.dat b.dat` | rms/max difference of \|U\| and p - mean between two solutions |
+| `lowMach/mkcavity.py case [--nx 64 --Re 100 --M 0.1 --flux ausm+up --lowmach-fix --no-precond --cfl 1.5]` | lid-driven cavity, isothermal walls, steady namelist |
+| `lowMach/cavity_check.py file.dat[:label] ... [--png f.png]` | centreline velocities against Ghia et al. (Re 100), pressure range, density variation |
+| `lowMach/mkairfoil_dbns.py case [--nt 121 --nr 56 --M 0.02 --Re 5000 --farfield --limiter ... --flux roe]` | NACA 0012 with `coupledPU/mkairfoil.py`, dbns namelist |
+| `lowMach/airfoil_forces.py case [file.dat] [--cp f.dat --png f.png]` | Cd (pressure/viscous), Cl, Cp, Cf |
+| `lowMach/mkplate.py case [--Re 1e4 --M 0.1 --nx 100 --ny 48 --y1 5e-4]` | laminar flat plate |
+| `lowMach/plate_check.py case [file.dat] [--png f.png]` | Cf against Blasius |
