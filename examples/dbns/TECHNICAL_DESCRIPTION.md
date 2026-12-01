@@ -1,4 +1,4 @@
-# dbns - technical description
+# dbns / dbns-fmg-fas - technical description
 
 ## 1. Equations
 Compressible Euler / Navier-Stokes equations for a calorically perfect gas, in integral form for a cell P of volume V:
@@ -100,9 +100,13 @@ zero residual in some equations at step 1).
     K = M_r^2,  M_r^2 = min(1, max(|u|^2/c^2, mach_floor^2, (u_unsteady/c)^2))
 
 i.e. only the pressure equation of the pseudo-time system is multiplied by M_r^2, which brings the acoustic speed to O(|u|).
-Combined with the point-implicit term this gives K_eff = K (1+s)/(1+sK). For dual time u_unsteady = L_ref/(pi dt), L_ref the
-largest extent of the domain (unsteady preconditioning of Venkateswaran & Merkle): without it the pressure mode is damped at
-rate M_r^2 only and the sub-iterations stall when dt is shorter than the acoustic transit time. P is nonsingular, so the
+Combined with the point-implicit term this gives K_eff = K (1+s)/(1+sK). For dual time u_unsteady = L_ref/(pi dt) (unsteady
+preconditioning of Venkateswaran & Merkle), L_ref = `unsteady_lref`: by default (< 0) the largest extent of the domain, 0
+switches the bound off. Without any weakening the pressure mode is damped at rate M_r^2 only and the sub-iterations stall when
+dt is shorter than the acoustic transit time; K_eff already does that weakening cell by cell (s grows as dtau/dt). The
+domain-extent default is wrong for a body in a large far field: for the NACA 0012 at M = 0.02 (R = 20 c, L_ref = 40 c) and a
+convective step dt = c/U/37 it gives u_unsteady = 3200 m/s, M_r = 1 - preconditioning off and, through the cut-off Mach number,
+the unscaled AUSM+-up dissipation - and the first dual step diverged; with `unsteady_lref = 0` it is stable. P is nonsingular, so the
 converged solution does not depend on it; low-Mach **accuracy** comes from the flux (`ausm+up` or `lowmach_fix`).
 Roe without the fix diverges with preconditioning (its O(c) momentum dissipation is inconsistent with the slowed pressure mode).
 
@@ -158,3 +162,90 @@ Selected by `bctype` of the region in `polyMesh/boundary`; reference data come f
 - Dual time stepping is explicit in pseudo time: at M = 0.1 it is slower than explicit RK3; it pays off at lower Mach numbers
   or for steady problems.
 - `inlet` imposes the full state (use `subsonicInlet` for subsonic inflow); serial.
+
+## 10. Agglomeration multigrid: `dbns-fmg-fas` (`applications/dbns-fmg-fas`)
+A second application with the same numerics as `dbns` (it is a copy of it: same namelist, same cases, same results with
+`mg_levels = 1`) in which every steady pseudo-time iteration and every dual-time sub-iteration is a **Full Approximation Scheme
+(FAS)** multigrid cycle on agglomerated coarse grids, optionally with a **Full Multigrid (FMG)** start-up for steady runs. The
+method follows Lygidakis, Sarakinos & Nikolos, *Adv. Eng. Softw.* 101 (2016) 77-97 (project file `Lygidakis2016.pdf`), with
+the node-centred median-dual setting of the paper translated to the cell-centred fC mesh: the control volumes are the cells,
+the paper's "nodes" are cells and its "edges" are inner faces.
+
+| part | file (`applications/dbns-fmg-fas/`) | what |
+|------|------|------|
+| driver | `dbns_fmg_fas.f90` | `dbns.f90` + `mg_init`, FMG start-up, `mg_steady_iteration` / `mg_advance_dual_step` in the time loop |
+| coarse grids | `dbns_agglomeration.f90` | type `mg_level`, level 1 from `geometry`, agglomeration, coarse faces/volumes/boundary faces |
+| cycles | `dbns_multigrid.f90` | coarse residual, coarse smoother, restriction, FAS forcing, prolongation, V/W cycles, FMG |
+| changed | `dbns_dualtime.f90`, `dbns_boundary.f90`, `dbns_output.f90`, `dbns_parameters.f90`, `dbns_fields.f90` | reusable pieces (see below), `agglomerate_L<l>` VTU fields, `mg_*` input |
+
+**Agglomeration** (paper sec. 3.1, steps 1-10). Level l+1 from level l by fusing neighbouring control volumes:
+- Advancing front from the walls: the first seed list is the cells touching a `wall` patch (any boundary cell if there is none);
+  each new agglomerate is grown from its seed, and its not yet agglomerated neighbours form the next seed list, ordered by the
+  number of times the front touched them (descending), ties by the number of neighbours (ascending) (step 5).
+- Growth: the eligible neighbour with the strongest connection to the agglomerate is added until the size limit (rule g):
+  `mg_max_agg` interior / `mg_max_agg_bnd` boundary cells (default 4/2 in 2D - detected from `empty` patches - and 8/4 in 3D).
+  Strength = number of shared faces (`mg_agglomeration = 'isotropic'`, default) or sum of |S|/d over the shared faces
+  ('directional', semi-coarsening along the stiff direction of stretched cells).
+- Boundary rules (a)-(e): cells are fused only if they touch exactly the same set of boundary patches (interior with interior,
+  a wall cell with cells of the same wall, ...); a cell touching two or more patches other than `symmetry`/`empty`, or whose own
+  boundary faces form a corner (normals > 30 deg apart), is a singleton on all coarser levels; two boundary cells are fused only
+  if their mean boundary normals differ by less than `mg_max_angle` [20 deg].
+- Step 7: left-over singletons (not constrained) join the eligible neighbouring agglomerate with the fewest members.
+- Coarse geometry (step 10): volume = sum, centroid = volume-weighted, one coarse inner face per pair of adjacent agglomerates with
+  the summed, consistently oriented area vectors of the fine faces between them; one coarse boundary face per (agglomerate,
+  patch) with the summed area vector, area-weighted centre and area-weighted reference state (qbnd, Tbnd) of the boundary
+  condition. `empty` faces are kept per patch, so a one-layer mesh stays 2D on every level (the summed front and back faces of an
+  agglomerate cancel, as the pressure fluxes do).
+- The coarsening stops when a level has fewer than 8 cells or when it would keep more than 80 % of the cells.
+The level statistics are printed at start-up, and with `mg_write_levels` the VTU files get the agglomerate index of every fine
+cell on each coarse level (`agglomerate_L2`, ...; `common/plot_agglomeration.py` draws them for 2D meshes).
+
+**Coarse-level operator.** First-order (no reconstruction) inviscid flux with the same Riemann solver; thin-layer viscous flux
+between the two cell centres, F_v.S = [0, mu |S| du/d, mu |S| d(|u|^2/2)/d + k |S| dT/d]; boundary faces through
+`boundary_ghost` (the ghost-state routine of the fine mesh, now callable with any normal and reference state), viscous boundary
+faces with the face state (q_i + q_g)/2 at the normal distance; no SGS viscosity on coarse levels. Spectral radii as on the fine
+mesh (with the preconditioned speeds), so the coarse pseudo time step is CFL V/(sum lambda |S|/2) with `mg_coarse_cfl`
+[= `pseudo_cfl`].
+
+**FAS cycle.** With the extensive residual E_l(W) = R_l(W) - V (a0 W + a1 W^n + a2 W^(n-1))/dt (a0 = 0 for steady), level l
+solves E_l(W_l) + P_l = 0, P_1 = 0:
+
+    W_(l+1)^(0) = sum_i V_i W_i / V_I                                   (restriction of the state, Eq. 14)
+    P_(l+1)     = sum_i (E_l + P_l)_i - E_(l+1)(W_(l+1)^(0))            (residual restriction + forcing, Eqs. 15-18)
+    W_l        += I [ W_(l+1) - W_(l+1)^(0) ]                           (correction prolongation, Eqs. 19-21)
+
+(sums over the cells i of agglomerate I). Smoother on every level: the 4-stage point-implicit pseudo-time step of section 4 with
+the low-Mach preconditioner (fine level: `pseudo_time_step` itself; coarse levels: the same stages with the forcing term). `mg_pre`
+sweeps before and `mg_post` after the coarse-grid correction, `mg_cycle` = V or W (W: two coarse visits per level). The physical
+time levels W^n, W^(n-1) are restricted (volume-weighted) at the start of every physical step; since the BDF term is linear it
+cancels in the forcing, and the coarse levels solve the same dual-time problem. A coarse-level stage or a prolongated correction
+that would give non-positive density or pressure in a cell is not applied in that cell (fix-up).
+
+**Prolongation.** `mg_prolongation = 'injection'` (Eq. 19, dW_i = dW_I) or `'distance'` (Eq. 20, inverse-distance weights
+|x_i - x_K|^-4 over the parent agglomerate and its coarse neighbours touching the same boundary patches), followed with
+`mg_smooth_correction` by one volume-weighted averaging of the corrections over each cell and its face neighbours (Eq. 21),
+and multiplied by `mg_correction_factor` [1]. Default 'distance' + averaging: with plain injection the piecewise-constant
+corrections excite the second-order fine operator - deep V cycles on the 64^2 cavity and the dual-time NACA steps diverge.
+
+**FMG start-up** (`mg_fmg`, steady only, not on restart; paper sec. 3.2): the initial field is restricted to level
+`mg_fmg_start` [3], FAS cycles with that level as the finest are run until its residual has dropped by `mg_fmg_tol` [1e-2] (at most
+`mg_fmg_cycles`), the correction is prolongated to the next finer level, and so on; then the normal cycles on level 1.
+
+**Reused / refactored pieces of `dbns`.** `dbns_dualtime`: `dual_step_setup` / `dual_step_finish` (BDF coefficients, unsteady
+bound, shift of the time levels), `fine_operator` (G on the fine mesh), `residual_norm`, `precondition_state` (any level),
+`pseudo_time_step` public. `dbns_boundary`: `boundary_ghost(ib, n, qref, Tref, qi, qg)`. The monitor, restart file and outputs
+are those of `dbns`; the restart contains the fine solution only (the coarse levels are rebuilt from it), so steady and dual
+restarts continue bit for bit.
+
+**Cost and limits.** A V(1,0) cycle with 4-5 levels costs about 1.5 fine sweeps, W(1,0) about 1.8, W(2,0) about 3 (measured).
+Average residual reduction per cycle: cavity 0.92 (V) / 0.82 (W), against 0.9974 per single-grid iteration. The smoother is
+explicit: on cells of high aspect ratio (airfoil boundary layer 400, C-grid wake 60) its pseudo step is set by the thin direction,
+error components along the long direction are neither damped nor coarsened, and the rate degrades: on the dual-time steps of the
+NACA 0012 C-grid W(2,0) reduces the residual by 0.90-0.93 per cycle (single grid 0.9995 per sweep), and when a step starts from
+an already small residual the first coarse-grid corrections raise it before it falls (factor 2 in the first 2-3 cycles). Over a
+whole developed step 25 W(2,0) cycles end at 0.74-0.80 of the starting residual, so the NACA dual-time steps are not converged
+(README: the oscillation of that run decays, which is not a reliable statement about the physical flow). Directional agglomeration alone
+does not help there (it was worse than isotropic on the C-grid: it coarsens only across the wake); the remedy in the literature is
+an implicit smoother along lines in the stiff direction (Mavriplis 1998). A scalar line-implicit stage (Rusanov-type line
+Jacobian, Thomas solves) was tried: it is stable only at reduced CFL and was slower than the explicit smoother (flat plate: W cycle
+820 against 524 cycles), so it is not part of the solver. Serial; the agglomeration is done once at start-up (not adapted).

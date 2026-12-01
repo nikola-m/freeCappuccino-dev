@@ -9,10 +9,11 @@
 #    (about 1 min per option on one core; --quick runs 1B only)
 # 3. Low Mach: steady lid-driven cavity Re 100, 32x32, M = 0.01, preconditioned AUSM+-up, against Ghia et al.;
 #    restart check (explicit Sod, continued at t = 0.1, must be bitwise identical)
+# 5. If bin/dbns-fmg-fas exists next to the dbns binary: the cavity with single grid, FAS V and W cycles
 #    (the NACA 0012 and flat-plate cases of lowMach/ are not included: about 1.5 h and 7 min)
 # Python 3 with numpy and matplotlib is needed for the case generators and the post-processing.
 set -e
-BIN=${1:-$(cd "$(dirname "$0")/../.." && pwd)/bin/dbns}
+BIN=$(realpath "${1:-$(dirname "$0")/../../bin/dbns}")   # absolute: the cases run in WORK
 WORK=${2:-/tmp/dbns_validation}
 OPTS="1A 1B 1C"
 [ "$3" == "--quick" ] && OPTS="1B"
@@ -53,4 +54,16 @@ rm -rf rst; python3 "$HERE/sodShockTube/mksod.py" rst --nx 200 > /dev/null
   && sed -i 's/^  t_end = .*/  t_end = 0.1/' dbns-roe.nml && rm -f restart_dbns && $BIN dbns-roe.nml > log2 2>&1 \
   && sed -i 's/^  t_end = .*/  t_end = 0.2/; s|^/$|  restart = .true.\n/|' dbns-roe.nml && $BIN dbns-roe.nml > log3 2>&1 \
   && cmp full.dat vtk/$(ls vtk | grep '\.dat$' | sort | tail -n 1) && echo "restart: identical" )
+MGBIN=$(dirname "$BIN")/dbns-fmg-fas
+if [ -x "$MGBIN" ]; then
+  echo "== 5. dbns-fmg-fas: cavity 32x32, M = 0.01 - single grid against FAS V and W cycles (same solution)"
+  for v in sg:1:V mgV:4:V mgW:4:W; do
+    n=${v%%:*}; r=${v#*:}; lv=${r%%:*}; cy=${r#*:}
+    rm -rf mg-$n; python3 "$HERE/lowMach/mkcavity.py" mg-$n --nx 32 --M 0.01 > /dev/null
+    sed -i "s|^/$|  mg_levels = $lv\n  mg_cycle = '$cy'\n/|" mg-$n/dbns.nml
+    ( cd mg-$n && $MGBIN dbns.nml > log 2>&1 )
+    echo "-- $n: $(grep -o 'steps = *[0-9]*' mg-$n/log), $(grep 'CPU time' mg-$n/log | awk '{print $4" s"}')"
+    python3 "$HERE/lowMach/cavity_check.py" mg-$n/vtk/$(ls mg-$n/vtk | grep "\.dat$" | sort | tail -n 1):$n | tail -n 1
+  done
+fi
 echo "figures in $WORK"

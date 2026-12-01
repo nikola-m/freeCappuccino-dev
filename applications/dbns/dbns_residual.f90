@@ -235,7 +235,6 @@ subroutine compute_residual
         flux = flux - fvis
         smax = smax + 2.0_dp*nu_eff/dist
         smax_pc = smax_pc + 2.0_dp*nu_eff/dist
-      smax_pc = smax_pc + 2.0_dp*nu_eff/dist
       endif
 
       ! Accumulation to owner

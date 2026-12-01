@@ -29,6 +29,9 @@ make execut=bin/decomposition makefile_dir=applications/Decomposition LDFLAGS=-O
 #
 # Make dbns explicit density-based compressible flow solver:
 make execut=bin/dbns makefile_dir=applications/dbns BUILD_DIR=build-dbns
+
+# Make dbns-fmg-fas, dbns with agglomeration multigrid (FAS / FMG-FAS):
+make execut=bin/dbns-fmg-fas makefile_dir=applications/dbns-fmg-fas BUILD_DIR=build-dbns-fmg-fas
 #
 # Make elasticity: block-coupled finite volume solver for linear elasticity:
 make execut=bin/elasticity makefile_dir=applications/blockCoupledElasticity BUILD_DIR=build-elasticity

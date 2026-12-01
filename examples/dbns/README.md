@@ -1,4 +1,4 @@
-# dbns - explicit density-based solver for compressible flow
+# dbns / dbns-fmg-fas - density-based solvers for compressible flow
 
 `dbns` is a stand-alone freeCappuccino application (`applications/dbns`) for compressible flow of a perfect gas.
 It is a port of the `dbns3d` solver by Nikola Mirkov: explicit Runge-Kutta in time, MUSCL reconstruction of primitive variables,
@@ -21,6 +21,18 @@ limiter `slope_limiter_face_based` in `gradients.f90` (no CSR matrix needed, gho
 | dual time | `dbns_dualtime.f90` | BDF1/BDF2 dual time stepping, steady pseudo-time iterations, low-Mach preconditioner |
 | output | `dbns_output.f90` | monitor, VTU/PVD + ASCII `.dat`, wall sampling, restart file |
 
+**`dbns-fmg-fas`** (`applications/dbns-fmg-fas`) is the same solver with an **agglomeration multigrid**: every steady
+pseudo-time iteration and every dual-time sub-iteration is a Full Approximation Scheme V or W cycle on coarse grids built by
+agglomerating the fine cells, with an optional Full Multigrid start-up (Lygidakis, Sarakinos & Nikolos 2016). It reads the
+same cases and namelists (plus `mg_*` parameters), gives the same results with `mg_levels = 1`, and runs the explicit schemes
+exactly as `dbns`. Section "Multigrid" below and `TECHNICAL_DESCRIPTION.md` section 10.
+
+| part | file (`applications/dbns-fmg-fas/`) | what |
+|------|------|------|
+| driver | `dbns_fmg_fas.f90` | `dbns.f90` + multigrid set-up, FMG start-up, FAS cycles in the time loop |
+| coarse grids | `dbns_agglomeration.f90` | advancing-front agglomeration from the walls, coarse faces/volumes/boundary faces |
+| cycles | `dbns_multigrid.f90` | first-order + thin-layer coarse residual, coarse smoother, restriction, forcing, prolongation, V/W, FMG |
+
 Reused from freeCappuccino: `geometry` (`read_mesh`, native polyMesh), `gradients` (Gauss/LSQ/WLSQ, face-based limiters),
 `field_initialization` (0/U, 0/p, 0/T), `output` (VTU writer), `utils`.
 Documents: `TECHNICAL_DESCRIPTION.md` (method, equations, design), `QUICK_REFERENCE.md` (input, BCs, recipes).
@@ -28,10 +40,11 @@ Documents: `TECHNICAL_DESCRIPTION.md` (method, equations, design), `QUICK_REFERE
 ## Build and run
 ```sh
 make execut=bin/dbns makefile_dir=applications/dbns BUILD_DIR=build-dbns   # or ./Allmake
+make execut=bin/dbns-fmg-fas makefile_dir=applications/dbns-fmg-fas BUILD_DIR=build-dbns-fmg-fas
 python3 examples/dbns/sodShockTube/mksod.py sod --nx 200
 cd sod && ../bin/dbns dbns-hllc.nml                    # argument: namelist file (default dbns.nml)
 python3 ../examples/dbns/sodShockTube/sod_check.py vtk/dbns_000174.dat:hllc --png sod.png
-sh examples/dbns/run_validation.sh [bin/dbns] [workdir] [--quick]    # everything below (about 4 min)
+bash examples/dbns/run_validation.sh [bin/dbns] [workdir] [--quick]    # cases 1-3 + multigrid cavity (about 5 min)
 ```
 A case directory holds `polyMesh/` (native format, including `cells` for VTU output), `0/U`, `0/p`, `0/T` and the
 namelist. Results go to `vtk/dbns_NNNNNN.vtu` (+ `vtk/dbns.pvd` for ParaView), `vtk/dbns_NNNNNN.dat` (cell centre
@@ -99,14 +112,14 @@ Steady and unsteady low-Mach flows with `time_scheme = 'steady' | 'dual'` and `p
 state), 32 x 32 cells, non-dimensional (rho = U_lid = R = 1):
 ```sh
 python3 lowMach/mkcavity.py cav --nx 32 --M 0.01            # --flux ausm+up (default) | roe --lowmach-fix, --no-precond
-cd cav && ../bin/dbns && python3 ../lowMach/cavity_check.py vtk/dbns_006023.dat --png cav.png
+cd cav && ../bin/dbns && python3 ../lowMach/cavity_check.py vtk/dbns_006142.dat --png cav.png
 ```
 | M | flux | iterations to 1e-7 | max \|u - Ghia\| | max \|v - Ghia\| | (rho_max - rho_min)/rho |
 |---|------|------|------|------|------|
-| 0.1   | AUSM+-up | 6024 | 0.0037 | 0.0052 | 2.5e-2 |
-| 0.01  | AUSM+-up | 6023 | 0.0034 | 0.0056 | 2.5e-4 |
-| 0.001 | AUSM+-up | 6024 | 0.0034 | 0.0056 | 2.5e-6 |
-| 0.01, 0.001 | Roe + `lowmach_fix` | 6023 | 0.0044 | 0.0066 | |
+| 0.1   | AUSM+-up | 6049 | 0.0037 | 0.0052 | 2.5e-2 |
+| 0.01  | AUSM+-up | 6142 | 0.0034 | 0.0056 | 2.5e-4 |
+| 0.001 | AUSM+-up | 6142 | 0.0034 | 0.0056 | 2.5e-6 |
+| 0.01, 0.001 | Roe + `lowmach_fix` | 6142 | 0.0044 | 0.0065 | |
 
 Convergence does not depend on the Mach number and the density variation scales with M^2 (incompressible limit). Roe
 without the fix diverges with preconditioning; without preconditioning it stalls at 9e-7 after 9000 iterations.
@@ -146,10 +159,62 @@ preconditioned, `subsonicInlet` + `pressure`:
 python3 lowMach/mkplate.py plate && cd plate && ../bin/dbns && python3 ../lowMach/plate_check.py . --png cf.png
 ```
 Cf within +0.5 % (mean) / 2.1 % (max) of Blasius 0.664/sqrt(Re_x) for 0.1 <= x <= 0.9; plate drag +3.2 % above 1.328/sqrt(Re_L)
-(of which +1.7 % is the 2.326/Re_L correction of the leading-edge region). 30400 iterations to 1e-6, 7 min.
+(of which +1.7 % is the 2.326/Re_L correction of the leading-edge region). 29951 iterations to 1e-6, 6.4 min.
 
 **Restart**: `restart = T` continues from `restart_dbns`; explicit (Sod, restart at t = 0.1) and dual-time (cavity, restart at t = 1)
 continuations are bitwise identical to uninterrupted runs.
 
 **SGS** (smoke test only, not validated): cavity Re = 1e4, M = 0.3, RK3, 400 steps, each model runs without NaN with mu_t >= 0;
 max mu_t/mu = 9.2 (Smagorinsky), 0.68 (Vreman), 0.44 (WALE), 2e-6 (sigma: vanishes for 2D flow, as designed).
+
+## Multigrid (`dbns-fmg-fas`)
+Same cases and namelists; the `mg_*` parameters (`QUICK_REFERENCE.md`) switch the steady pseudo-time iterations and the
+dual-time sub-iterations to FAS cycles on agglomerated grids (defaults: 4 levels, isotropic agglomeration, V(1,0), distance-weighted
+prolongation with volume-weighted smoothing). `mg_levels = 1` reproduces `dbns` bit for bit (cavity, 300 iterations); Sod
+(explicit) is identical; steady multigrid restarts continue bit for bit. The agglomerates of every level are written to the
+VTU files (`agglomerate_L2`, ...) and drawn by `common/plot_agglomeration.py`:
+```sh
+cd cav && ../bin/dbns-fmg-fas                       # dbns.nml of mkcavity.py; add mg_cycle = 'W', mg_fmg = T, ...
+python3 ../examples/dbns/common/plot_agglomeration.py . --levels 2 3 4 --png agg.png
+```
+Steady cases, same tolerances as the single-grid runs; one CPU core, runs timed one at a time; one V(1,0) cycle costs about
+1.5 fine sweeps, W(1,0) 1.8, W(2,0) 3:
+
+| case | single grid | V(1,0) | W(1,0) | speed-up (best) |
+|------|------|------|------|------|
+| cavity 32^2, Re 100, M 0.01 (4 levels) | 6142 it, 18.8 s | 199 cyc, 0.69 s | 83 cyc, 0.36 s | 52 |
+| cavity 64^2 (5 levels) | 18650 it, 204 s | 190 cyc, 3.27 s | 110 cyc, 2.13 s | 96 |
+| cavity 128^2 (6 levels) | not run | 224 cyc, 16 s | 203 cyc, 18 s | |
+| flat plate 100 x 48, AR up to 400 (4 levels) | 29951 it, 384 s | 2543 cyc, 49.8 s | 525 cyc, 11.0 s | 35 |
+
+The converged solutions are those of the single grid: cavity errors against Ghia et al. unchanged (32^2: u 0.0034, v 0.0056),
+plate Cf +0.52 % (mean) of Blasius. FMG (`mg_fmg = T`, start on level 3) on the 32^2 cavity: 181 V cycles, 0.64 s against 0.69 s
+from the uniform start - at Re = 100 the flow has no fine-grid structure that a coarse start-up would save. Directional
+agglomeration (`mg_agglomeration = 'directional'`) gives the same cycle counts on these meshes (cavity V 209, plate W 524).
+
+**NACA 0012, unsteady** (Re = 5000, alpha = 0, M = 0.02). The flow behind the airfoil has no steady state: the stalling
+convergence of the coupled pressure-based solver (`coupledPU/README.md`, Cd = 0.05568) is that of a time-dependent flow, and
+Cd has to be computed by averaging. C-grid 201 x 96 (42 240 cells, wake resolved), steady start-up with the limiter (600
+iterations, `dbns`), then dual time unlimited with dt = 0.005 s (c/U = 0.147 s, 29 steps per convective time) and 25 W(2,0)
+cycles per step on 5 levels (42240 / 10767 / 2795 / 750 / 213 cells):
+```sh
+python3 lowMach/mkairfoil_dbns.py nacaC --grid c --nt 201 --nr 96 --M 0.02 --Re 5000 --maxit 600 --unsteady 0.005 --tunsteady 2.5
+cd nacaC && ../bin/dbns && ../bin/dbns-fmg-fas dbns-unsteady.nml          # about 10 s per time step
+python3 ../examples/dbns/lowMach/airfoil_force_history.py . --t0 600 --tavg 1.0 --png history.png
+```
+| averaging window | Cd | pressure | friction | Cl | peak-to-peak Cd | St (Cl spectrum) |
+|------|------|------|------|------|------|------|
+| t = 1.0 - 2.5 s (10.2 c/U) | 0.05243 | 0.01820 | 0.03423 | 0 (std 9e-5) | 9.4e-4 | 1.37 |
+| t = 1.5 - 2.5 s (6.8 c/U) | 0.05237 | 0.01818 | 0.03420 | 0 (std 3e-5) | 3.5e-4 | 1.32 |
+| fC coupled pressure-based, O-grid 201 x 96 (stalled steady iterations) | 0.05568 | | | | | |
+
+**The oscillation decays in this run.** Peak-to-peak Cd falls by a factor of 2 every 0.25 s (4.1e-3 at t = 0.4-0.65 s,
+6.7e-4 at 1.15-1.4 s, 4.3e-5 at 2.4-2.5 s; Cl the same), with St = f c/U = 1.3-1.4 and 21 time steps per period, so the
+solution tends to a steady state with Cd = 0.0523, and the time average equals the steady value. This does not confirm the
+sustained unsteadiness of the pressure-based runs, and it is not a test of it either: 25 W(2,0) cycles per step reduce the
+sub-iteration residual only to 0.74-0.80 of its value at the start of the step (`inner_tolerance` 1e-4 is never reached), so the
+dual-time steps are far from converged and act partly as damped pseudo-time steps; with 21 steps per period BDF2 also damps
+the mode. A conclusive run needs converged sub-iterations (more cycles, or a line-implicit smoother) and dt <= 0.0025 s - at
+least 4 times the 84 min of this one. The 6 % gap to the coupled solver mixes mesh (C- against O-grid), scheme and this
+damping. Equal-cost comparison on one dual step: 25 W(2,0) cycles (11.2 s) against 75 single-grid sweeps (11.1 s) - multigrid
+reduces the residual, the single grid leaves it at 1.09 of its start value.

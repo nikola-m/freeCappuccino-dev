@@ -87,6 +87,11 @@ real(dp) :: mach_floor = 0.1_dp            ! lower bound of the reference Mach n
 ! bound of the reference velocity of the preconditioner in dual time stepping (unsteady preconditioning,
 ! Venkateswaran & Merkle 1995): M_r = min(1, max(|u|/c, mach_floor, u_unsteady/c)).
 real(dp) :: u_unsteady = 0.0_dp
+! Length L_ref of the unsteady bound: < 0 - largest extent of the domain (default), = 0 - no unsteady bound
+! (the point-implicit K_eff of the dual-time stages still weakens the preconditioner for small dt), > 0 - given
+! length, e.g. the chord of an airfoil in a large far field (with the domain extent, 40 chords, and a
+! convective time step the bound switches the preconditioner and the low-Mach scaling of 'ausm+up' off).
+real(dp) :: unsteady_lref = -1.0_dp
 
 ! Restart
 logical  :: restart = .false.              ! start from restart_file
@@ -116,7 +121,7 @@ namelist /dbns_input/ title, mesh_format, &
                       lowmach_fix, sgs_model, C_sgs, Pr_t, &
                       time_scheme, cfl, dt_fixed, t_end, max_steps, &
                       bdf_order, inner_iterations, inner_tolerance, pseudo_cfl, local_dtau, steady_tolerance, &
-                      preconditioning, mach_floor, restart, restart_file, &
+                      preconditioning, mach_floor, unsteady_lref, restart, restart_file, &
                       monitor_interval, write_interval, write_times, &
                       sample_patches, sample_interval
 
@@ -244,6 +249,8 @@ subroutine read_dbns_input
   if ( any( time_scheme == ['dual  ', 'steady'] ) ) then
     write(*,'(4x,a,f8.3,a,l2)')  'pseudo_cfl      = ', pseudo_cfl, ',  local_dtau = ', local_dtau
     write(*,'(4x,a,l2,a,f8.4)')  'preconditioning = ', preconditioning, ',  mach_floor = ', mach_floor
+    if ( time_scheme == 'dual' .and. preconditioning ) write(*,'(4x,a,es10.3,a)') 'unsteady_lref   = ', unsteady_lref, &
+                                                         '  (<0: domain extent, 0: off)'
   endif
   if ( lowmach_fix ) write(*,'(4x,a)') 'lowmach_fix     = T'
   if ( restart ) write(*,'(4x,a,a)') 'restart from    = ', trim(restart_file)

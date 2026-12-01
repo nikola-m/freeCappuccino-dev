@@ -22,7 +22,7 @@ module dbns_dualtime
 !   Low-Mach preconditioning (rank-one pressure scaling, dbns3d):
 !       P G = G + (M_r^2 - 1) r (l . G),   l = dp/dcon,  r = dcon/dp at constant entropy and velocity,
 !       M_r = min(1, max(|u|/c, mach_floor, L_ref/(pi dt c))),
-!   L_ref = largest extent of the domain; the last bound (dual time only) is the unsteady preconditioning of
+!   L_ref = unsteady_lref (default: largest extent of the domain, 0: no bound); the last bound (dual time only) is the unsteady preconditioning of
 !   Venkateswaran & Merkle (AIAA 95-0078): for physical steps shorter than the acoustic transit time the
 !   preconditioner is switched off gradually, otherwise the sub-iterations stall.
 !   In the (p, u, s) variables this multiplies only the pressure equation of the pseudo-time system by M_r^2,
@@ -68,9 +68,15 @@ subroutine advance_dual_step(dt, dt_max, ninner, rnorm0, rnorm)
   dt = min( dt_fixed, dt_max )
 
   ! Unsteady preconditioning: the reference velocity is not allowed below L_ref/(pi dt)
-  if ( lref <= 0.0_dp ) lref = max( maxval(xc(1:numCells))-minval(xc(1:numCells)), &
-                                    maxval(yc(1:numCells))-minval(yc(1:numCells)), &
-                                    maxval(zc(1:numCells))-minval(zc(1:numCells)) )
+  if ( lref <= 0.0_dp ) then
+    if ( unsteady_lref < 0.0_dp ) then
+      lref = max( maxval(xc(1:numCells))-minval(xc(1:numCells)), &
+                  maxval(yc(1:numCells))-minval(yc(1:numCells)), &
+                  maxval(zc(1:numCells))-minval(zc(1:numCells)) )
+    else
+      lref = unsteady_lref
+    endif
+  endif
   u_unsteady = lref/( 3.14159265358979_dp*dt )
 
   if ( bdf_order >= 2 .and. nold == 1 .and. dt_old > 0.0_dp ) then
