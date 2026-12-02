@@ -83,18 +83,36 @@ end function
 ! > Create new CSR matrix object for given mesh data.
 !
 
-subroutine create_CSR_matrix
+subroutine create_CSR_matrix( quiet )
 !
 ! Define sparsity pattern according to given mesh connectivity data,
 ! and allocate arays representing system matrix in CSR format.
 !
+! It can be called again when the connectivity of the cells changes (the faces of a sliding AMI interface): the arrays that depend
+! on the pattern are then reallocated, the arrays of the sources and the inverse diagonal (numCells) are kept.
+! quiet: no report in the monitor file.
+!
 
   implicit none
+
+  logical, intent(in), optional :: quiet
+  logical :: talk
   
   integer :: i
   integer :: icell,ijp,ijn
   integer :: istart, iend
   integer :: k,ib,iPer
+
+  talk = .true.
+  if( present(quiet) ) talk = .not. quiet
+
+  ! Pattern of the previous call, if any.
+  if( allocated(ja) ) deallocate( ja )
+  if( allocated(diag) ) deallocate( diag )
+  if( allocated(ia) ) deallocate( ia )
+  if( allocated(a) ) deallocate( a )
+  if( allocated(icell_jcell_csr_index) ) deallocate( icell_jcell_csr_index )
+  if( allocated(jcell_icell_csr_index) ) deallocate( jcell_icell_csr_index )
 
 
   ! Number of non-zero elements in sparse matrix: nnz
@@ -109,14 +127,18 @@ subroutine create_CSR_matrix
   ! in a system on numCells unknowns. Nikola
   nnz = 2*(numInnerFaces+numPeriodic) + numCells
 
-  write ( *, '(a)' ) ' '
-  write ( *, '(a,i0)' ) '  Number of nonzero coefficients in sparse matrix, nnz = ', nnz
+  if( talk ) then
+    write ( *, '(a)' ) ' '
+    write ( *, '(a,i0)' ) '  Number of nonzero coefficients in sparse matrix, nnz = ', nnz
+  endif
 
   allocate ( iacoo(nnz) ) 
   allocate ( ja(nnz) )
 
-  write ( *, '(a)' ) ' '
-  write ( *, '(a,i0)' ) '  Creating CSR matrix sparsity pattern based on mesh data.'
+  if( talk ) then
+    write ( *, '(a)' ) ' '
+    write ( *, '(a,i0)' ) '  Creating CSR matrix sparsity pattern based on mesh data.'
+  endif
 
 !
 !  > Populate sparsity arrays for CSR format
@@ -215,6 +237,9 @@ subroutine create_CSR_matrix
   allocate( a(nnz) )
   a = 0.0_dp   ! Must not be left uninitialized: row sums with the diagonal subtracted are used in assembly.
 
+  ! The arrays below do not depend on the pattern: they are allocated in the first call only.
+  if( .not. allocated(su) ) then
+
 !
 ! > Source vectors
 !
@@ -238,7 +263,16 @@ subroutine create_CSR_matrix
 !
   allocate(apu(numCells) )
   allocate(apv(numCells) ) 
-  allocate(apw(numCells) ) 
+  allocate(apw(numCells) )
+
+  endif
+
+  ! The array of the piso algorithm that has the size of the matrix is reallocated.
+  if( allocated(h) ) then
+    deallocate( h )
+    allocate( h(nnz) )
+    h = 0.0_dp
+  endif
 
 !
 ! > Allocate array storing positions in the array for sparse matrix elements where specific cell pair coefs are stored.

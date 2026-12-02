@@ -4,6 +4,9 @@ variables.f90
 utils.f90
 matrix.f90
 geometry.f90
+ami_geometry.f90
+ami_supermesh.f90
+ami.f90
 moving_mesh.f90
 output.f90
 field_initialization.f90

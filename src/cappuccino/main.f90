@@ -62,6 +62,7 @@ program cappuccino
   use types
   use parameters
   use geometry
+  use ami, only: ami_setup, ami_changed
   use variables
   use fieldManipulation
   use sparse_matrix
@@ -119,6 +120,8 @@ program cappuccino
 
   call read_mesh
 
+  call ami_setup
+
   call create_CSR_matrix
 
   call create_fields
@@ -155,6 +158,9 @@ program cappuccino
 
       ! Moving mesh: new nodal coordinates (RBF), swept volumes and new cell volumes (GCL), geometry, mass fluxes relative to grid.
       if( DynamicMesh ) call mm_advance
+
+      ! Sliding AMI interface: the supermesh faces connect other pairs of cells, new sparsity pattern of the system matrix.
+      if( ami_changed ) call create_CSR_matrix( .true. )
 
       ! Two-phase flow: advance the interface to the new time level, set density, viscosity and forces.
       if( twoPhase ) call clsvof_advance

@@ -35,13 +35,15 @@ subroutine read_input_file
                       muplastic, muzero, muinfty, lamtime, acy,&    
                       calcVis, urfVis, non_newtonian_model
   use monitors
+  use ami, only: ami_patchA, ami_patchB, ami_tol, ami_cosMin, ami_gap, ami_epsArea, ami_search, ami_verbose, &
+                 ami_slide, ami_slide_side
   use clsvof, only: twoPhase, cl_rho1, cl_rho2, cl_mu1, cl_mu2, cl_sigma, cl_eps, cl_band, cl_nReinit, cl_cfl, cl_fmin, &
                     cl_ab2, cl_harmonic, cl_ic, cl_inside, cl_center, cl_radius, cl_flow, cl_vel, cl_omega, cl_vcenter, &
                     cl_T, cl_inflowF
   use phase_change, only: phaseChange, pc_Tsol, pc_Tliq, pc_cp, pc_L, pc_ks, pc_kl, pc_Amush, pc_eps, pc_maxit, pc_tolF
   use timescale, only: autotime, lenscale_option
   use moving_mesh, only: DynamicMesh, mm_motion, mm_patch, mm_amp, mm_freq, mm_vel, mm_center, mm_axis, mm_omega, &
-                         mm_rbf, mm_radius, mm_epsilon
+                         mm_rbf, mm_radius, mm_epsilon, mm_fixed_patch
 
 
   implicit none
@@ -335,6 +337,20 @@ subroutine read_input_file
         mm_rbf, &             ! RBF: wendland, gaussian, multiquadric, inverse_multiquadric, thin_plate.
         mm_radius, &          ! wendland: support radius (<= 0: diagonal of the bounding box).
         mm_epsilon, &         ! Shape parameter of gaussian, multiquadric, inverse_multiquadric.
+        mm_fixed_patch, &     ! Sliding mesh: wall patches in the moving region that are at rest (surfaces of revolution, e.g. casing).
+        !
+        ! Arbitrary Mesh Interface (AMI): non-conformal interface between two mesh blocks, patches of type 'ami'
+        !
+        ami_patchA, &         ! Names of the patches (type ami) of the side A of the interfaces; optional if there are two ami patches.
+        ami_patchB, &         ! Names of the coupled patches, side B.
+        ami_tol, &            ! Tolerated error of the coverage of the faces by the overlaps (fraction of the face area).
+        ami_cosMin, &         ! Faces overlap if the angle between the normals is within acos(ami_cosMin) of opposite directions.
+        ami_gap, &            ! Bounding boxes of the faces are expanded by this fraction of the face size (gap between the patches).
+        ami_epsArea, &        ! Overlaps below this fraction of the smaller face are dropped.
+        ami_search, &         ! Search of overlapping faces: 'front' (advancing front) or 'brute' (all pairs, for verification).
+        ami_verbose, &        ! Report in detail; verify the advancing front against the search of all pairs.
+        ami_slide, &          ! Sliding interface: the region on the side ami_slide_side moves as a rigid body (mm_motion rotate, translate).
+        ami_slide_side, &     ! Side of the interface that moves: 'A' or 'B'.
         !
         ! Reference values for reporting forces, fluxes, and coefficients.
         !

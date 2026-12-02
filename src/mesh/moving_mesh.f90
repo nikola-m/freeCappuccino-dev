@@ -39,6 +39,16 @@ module moving_mesh
 !    sum_f F_f (phi_f - phi_P), as it is in this code. It is the exact first order form of d(rho V phi)/dt + sum_f F_rel phi_f.
 !    Use the function vol_unsteady(inp) in place of vol(inp) in the first order unsteady term.
 !
+!    Sliding mesh (ami_slide = T): the region of the mesh on one side of an AMI interface moves as a rigid body (mm_motion = rotate,
+!    translate or oscillate), the other side stays at rest. The mesh is not deformed (no RBF): the nodes and the geometry of the moving
+!    region follow the rigid motion exactly, the volumes of the cells do not change, and the supermesh of the interface is rebuilt in
+!    every time step for the new positions of the nodes (module ami, subroutine ami_update). The faces of the supermesh are
+!    ordinary inner faces that do not move normal to themselves: their grid flux is zero. When the pairs of cells that are connected
+!    over the interface change, the numbering of the faces changes: the arrays of the faces here and in module variables are
+!    remapped, and the pattern of the sparse matrix is created again in the time loop (main). The velocity is the absolute
+!    velocity, the wall patches of the moving region move with it (except those in mm_fixed_patch, the surfaces of revolution
+!    that are at rest). See subroutines mm_init_sliding and mm_step_sliding.
+!
 !    Supported: laminar incompressible flow, first order implicit time stepping (bdf = T), SIMPLE and PISO, Gauss gradients,
 !    momentum, temperature and passive scalar equations. Everything else stops with a message (see init.f90).
 !    The moving patches have to be of type 'wall' (the velocity of the fluid at the wall is the velocity of the moving face),
@@ -65,7 +75,8 @@ module moving_mesh
   use types
   use parameters
   use geometry
-  use variables, only: flmass, den, u, v, w
+  use ami, only: nAMI, nAMIfaces, ami_slide, ami_zone, ami_update, ami_changed, ami_remap_faces, ami_closure, amiface
+  use variables, only: flmass, flmasso, flmassoo, flmassooo, den, u, v, w
 
   implicit none
 
@@ -84,6 +95,7 @@ module moving_mesh
   character( len=20 ) :: mm_rbf = 'wendland'             ! RBF: wendland, gaussian, multiquadric, inverse_multiquadric, thin_plate.
   real(dp) :: mm_radius = 0.0_dp                         ! wendland: support radius (<= 0: bounding box diagonal).
   real(dp) :: mm_epsilon = 1.0_dp                        ! Shape parameter of gaussian, multiquadric, inverse_multiquadric [1/m].
+  character( len=30 ), dimension(8) :: mm_fixed_patch = '' ! Sliding mesh: wall patches in the moving region that are at rest.
 
   ! Fields
   real(dp), dimension(:), allocatable :: xo, yo, zo       ! Nodal coordinates of the previous time level, [numNodes]
@@ -109,9 +121,17 @@ module moving_mesh
   real(dp), dimension(3), private :: axis_n = (/ 0.0_dp, 0.0_dp, 1.0_dp /)
   logical, private :: warned_fixed = .false.
 
+  ! Sliding mesh
+  logical, private :: sliding = .false.                                   ! The mesh slides over an AMI interface (ami_slide).
+  logical, dimension(:), allocatable, private :: nzone                    ! Node belongs to the moving region
+  logical, dimension(:), allocatable, private :: patch_zone               ! Boundary patch belongs to the moving region
+  real(dp), dimension(3,3), private :: Rrig = 0.0_dp                      ! Rigid motion in the time step: p' = c + Rrig.(p-c) + Trig
+  real(dp), dimension(3), private :: Trig = 0.0_dp
+
   private
 
   public :: DynamicMesh, mm_motion, mm_patch, mm_amp, mm_freq, mm_vel, mm_center, mm_axis, mm_omega, mm_rbf, mm_radius, mm_epsilon
+  public :: mm_fixed_patch
   public :: xo, yo, zo, volo, flux_grid, flmass_grid
   public :: mm_init, mm_advance, mm_pressure_source, mm_unsupported, mm_write_points, vol_unsteady
 
@@ -157,7 +177,16 @@ subroutine mm_init
   real(dp) :: bbmin(3), bbmax(3), diag, s
   real(dp) :: mem_mb
 
-  if( .not. DynamicMesh ) return
+  if( .not. DynamicMesh ) then
+    if( ami_slide ) then
+      write(*,'(a)') ' *** ami_slide = T needs DynamicMesh = T.'
+      write(6,'(a)') ' *** ami_slide = T needs DynamicMesh = T.'
+      stop
+    endif
+    return
+  endif
+
+  sliding = ( nAMI > 0 .and. ami_slide )
 
   !
   ! Setup that cannot be combined with the moving mesh
@@ -168,6 +197,7 @@ subroutine mm_init
   if( lturb )                            call mm_unsupported('turbulence models (TurbModel = none is required)')
   if( compressible )                     call mm_unsupported('compressible flow')
   if( nPer > 0 )                         call mm_unsupported('periodic boundaries')
+  if( nAMI > 0 .and. .not. ami_slide )   call mm_unsupported('AMI interfaces that do not slide (set ami_slide = T)')
   if( .not. (SIMPLE .or. PISO) )         call mm_unsupported('pressure-velocity coupling other than SIMPLE or PISO')
 
   select case( trim(mm_rbf) )
@@ -183,7 +213,9 @@ subroutine mm_init
   end select
 
   select case( trim(mm_motion) )
-    case('oscillate','translate','user')
+    case('oscillate','translate')
+    case('user')
+      if( sliding ) call mm_unsupported('mm_motion = user with a sliding interface (use rotate, translate or oscillate)')
     case('rotate')
       s = sqrt( sum( mm_axis**2 ) )
       if( s < small ) then
@@ -198,6 +230,11 @@ subroutine mm_init
 
   write(*,'(a)') ' '
   write(*,'(a)') '  Initializing moving mesh...'
+
+  if( sliding ) then
+    call mm_init_sliding
+    return
+  endif
 
   !
   ! Allocate and initialize the data
@@ -406,6 +443,11 @@ subroutine mm_step( tnew, dt, shift_flux )
   real(dp) :: fx, fy, fz, are2, qn, vn, dmax, volmin, voltot, gclerr, fixedmax
   real(dp) :: denf
 
+  if( sliding ) then
+    call mm_step_sliding( tnew, dt, shift_flux )
+    return
+  endif
+
   ! mass fluxes become absolute again (the flux of the grid of the previous step is added back)
   if( shift_flux ) then
     do i=1,numInnerFaces
@@ -529,6 +571,373 @@ subroutine mm_step( tnew, dt, shift_flux )
        '  total vol = ', voltot, '  GCL error = ', gclerr
 
 end subroutine mm_step
+
+
+!***********************************************************************
+!
+subroutine mm_init_sliding
+!
+!***********************************************************************
+!
+!  Setup of the sliding mesh: nodes of the moving region, patches in it, moving walls.
+!
+  implicit none
+
+  integer :: ib, ip, i, f, nbad, nzn, nInnerBase
+  logical :: found, zin, zfirst, fixedw
+
+  if( lread .and. time > 0.0_dp ) then
+    write(*,'(a)') ' *** Sliding interface: restart of the simulation is not supported (start at time 0).'
+    write(6,'(a)') ' *** Sliding interface: restart of the simulation is not supported (start at time 0).'
+    stop
+  endif
+
+  allocate( xo(numNodes), yo(numNodes), zo(numNodes) )
+  allocate( xini(numNodes), yini(numNodes), zini(numNodes) )
+  allocate( volo(numCells), vgeo(numCells), r8tmp(numCells) )
+  allocate( flux_grid(numFaces), flmass_grid(numFaces) )
+
+  xini = x;  yini = y;  zini = z
+  xo = x;    yo = y;    zo = z
+  volo = vol
+  flux_grid = 0.0_dp
+  flmass_grid = 0.0_dp
+
+  nInnerBase = numInnerFaces - nAMIfaces
+
+  !
+  ! Nodes of the moving region: the nodes of the faces of its cells. No node may be shared with a cell at rest.
+  !
+  allocate( nzone(numNodes) )
+  nzone = .false.
+
+  do f=1,numFaces
+    if( f > nInnerBase .and. f <= numInnerFaces ) cycle  ! supermesh faces have no nodes
+    if( ami_zone( owner(f) ) ) nzone( node(1:nnodes(f),f) ) = .true.
+  enddo
+
+  nbad = 0
+  do f=1,numFaces
+    if( f > nInnerBase .and. f <= numInnerFaces ) cycle
+    if( .not. ami_zone( owner(f) ) ) then
+      do i=1,nnodes(f)
+        if( nzone( node(i,f) ) ) nbad = nbad + 1
+      enddo
+    endif
+  enddo
+
+  if( nbad > 0 ) then
+    write(*,'(a,i0,a)') ' *** Sliding interface: ', nbad, ' nodes are shared by the moving region and the region at rest.'
+    write(6,'(a,i0,a)') ' *** Sliding interface: ', nbad, ' nodes are shared by the moving region and the region at rest.'
+    write(*,'(a)')      '     The two sides of the interface need separate nodes.'
+    stop
+  endif
+
+  nzn = count( nzone )
+
+  !
+  ! Patches in the moving region, moving walls
+  !
+  allocate( patch_zone(numBoundaries), patch_moves(numBoundaries) )
+  patch_zone = .false.
+  patch_moves = .false.
+  nmvface = 0
+
+  do ib=1,numBoundaries
+
+    if( nfaces(ib) == 0 ) cycle
+
+    zfirst = ami_zone( owner( startFace(ib) + 1 ) )
+
+    do i=1,nfaces(ib)
+      zin = ami_zone( owner( startFace(ib) + i ) )
+      if( zin .neqv. zfirst ) then
+        write(*,'(a)') ' *** Sliding interface: the patch '//trim(bcname(ib))//' has faces in the moving region and outside of it.'
+        write(6,'(a)') ' *** Sliding interface: the patch '//trim(bcname(ib))//' has faces in the moving region and outside of it.'
+        stop
+      endif
+    enddo
+
+    patch_zone(ib) = zfirst
+
+    if( zfirst .and. bctype(ib) == 'wall' ) then
+
+      fixedw = .false.
+      do ip=1,size(mm_fixed_patch)
+        if( len_trim(mm_fixed_patch(ip)) > 0 .and. trim(bcname(ib)) == trim(mm_fixed_patch(ip)) ) fixedw = .true.
+      enddo
+
+      if( .not. fixedw ) then
+        patch_moves(ib) = .true.
+        nmvface = nmvface + nfaces(ib)
+      endif
+
+    endif
+
+  enddo
+
+  do ip=1,size(mm_fixed_patch)
+    if( len_trim(mm_fixed_patch(ip)) == 0 ) cycle
+    found = .false.
+    do ib=1,numBoundaries
+      if( trim(bcname(ib)) == trim(mm_fixed_patch(ip)) .and. patch_zone(ib) .and. bctype(ib) == 'wall' ) found = .true.
+    enddo
+    if( .not. found ) then
+      write(*,'(a)') ' *** Sliding interface: mm_fixed_patch '//trim(mm_fixed_patch(ip))// &
+                     ' is not a wall patch in the moving region.'
+      write(6,'(a)') ' *** Sliding interface: mm_fixed_patch '//trim(mm_fixed_patch(ip))// &
+                     ' is not a wall patch in the moving region.'
+      stop
+    endif
+  enddo
+
+  allocate( xfo(max(nmvface,1)), yfo(max(nmvface,1)), zfo(max(nmvface,1)) )
+
+  write(*,'(a,i0,a,i0,a,i0,a)') '  Sliding mesh: moving region has ', count(ami_zone), ' cells and ', nzn, ' nodes, ', nmvface, &
+                                ' wall faces move with it.'
+  write(*,'(a)') '  Moving mesh is initialized.'
+  write(*,'(a)') ' '
+
+end subroutine mm_init_sliding
+
+
+!***********************************************************************
+!
+subroutine mm_rigid_setup( tnew, dt )
+!
+!***********************************************************************
+!
+!  Rigid motion of the moving region in the time step from tnew-dt to tnew: a point p goes to c + Rrig.(p-c) + Trig, a vector v (an
+!  area vector) to Rrig.v. c = mm_center.
+!
+  implicit none
+
+  real(dp), intent(in) :: tnew, dt
+
+  real(dp) :: th, ct, st, kx, ky, kz, s
+
+  Rrig = 0.0_dp
+  Rrig(1,1) = 1.0_dp;  Rrig(2,2) = 1.0_dp;  Rrig(3,3) = 1.0_dp
+  Trig = 0.0_dp
+
+  select case( trim(mm_motion) )
+
+    case('rotate')
+
+      th = mm_omega*dt
+      ct = cos(th)
+      st = sin(th)
+      kx = axis_n(1);  ky = axis_n(2);  kz = axis_n(3)
+      s = 1.0_dp - ct
+
+      ! Rodrigues: R = cos(th) I + sin(th) [k]x + (1-cos(th)) k k^T
+      Rrig(1,1) = ct + s*kx*kx;       Rrig(1,2) = s*kx*ky - st*kz;   Rrig(1,3) = s*kx*kz + st*ky
+      Rrig(2,1) = s*ky*kx + st*kz;    Rrig(2,2) = ct + s*ky*ky;      Rrig(2,3) = s*ky*kz - st*kx
+      Rrig(3,1) = s*kz*kx - st*ky;    Rrig(3,2) = s*kz*ky + st*kx;   Rrig(3,3) = ct + s*kz*kz
+
+    case('translate')
+
+      Trig = mm_vel*dt
+
+    case('oscillate')
+
+      Trig = mm_amp*( sin( 2.0_dp*pi*mm_freq*tnew ) - sin( 2.0_dp*pi*mm_freq*(tnew-dt) ) )
+
+  end select
+
+end subroutine mm_rigid_setup
+
+
+pure subroutine mm_rigid_point( px, py, pz )
+!
+!  Moves the point p with the rigid motion of the time step.
+!
+  implicit none
+  real(dp), intent(inout) :: px, py, pz
+  real(dp) :: rx, ry, rz
+  rx = px - mm_center(1);  ry = py - mm_center(2);  rz = pz - mm_center(3)
+  px = mm_center(1) + Rrig(1,1)*rx + Rrig(1,2)*ry + Rrig(1,3)*rz + Trig(1)
+  py = mm_center(2) + Rrig(2,1)*rx + Rrig(2,2)*ry + Rrig(2,3)*rz + Trig(2)
+  pz = mm_center(3) + Rrig(3,1)*rx + Rrig(3,2)*ry + Rrig(3,3)*rz + Trig(3)
+end subroutine mm_rigid_point
+
+
+pure subroutine mm_rigid_vector( vx, vy, vz )
+!
+!  Rotates the vector v with the rigid motion of the time step.
+!
+  implicit none
+  real(dp), intent(inout) :: vx, vy, vz
+  real(dp) :: tx, ty, tz
+  tx = Rrig(1,1)*vx + Rrig(1,2)*vy + Rrig(1,3)*vz
+  ty = Rrig(2,1)*vx + Rrig(2,2)*vy + Rrig(2,3)*vz
+  tz = Rrig(3,1)*vx + Rrig(3,2)*vy + Rrig(3,3)*vz
+  vx = tx;  vy = ty;  vz = tz
+end subroutine mm_rigid_vector
+
+
+!***********************************************************************
+!
+subroutine mm_step_sliding( tnew, dt, shift_flux )
+!
+!***********************************************************************
+!
+!  One time step of the sliding mesh (the counterpart of mm_step, see the header of the module):
+!
+!    1. Mass fluxes become absolute, old coordinates and the old centers of the moving wall faces are stored.
+!    2. The nodes of the moving region are moved rigidly (initial position + displacement at tnew). The cell centers, face
+!       centers and area vectors of the moving region follow the same rigid motion (interpolation factors and Df do not change).
+!    3. Volume swept by the faces and the mass fluxes of the grid. The volume of the cells does not change.
+!    4. Velocity of the fluid at the moving walls = velocity of the face.
+!    5. The supermesh of the interface is rebuilt. If the faces have been renumbered, the arrays of the faces are remapped, and
+!       the mass flux of the new faces is the interpolated absolute flux. The mass fluxes become relative to the grid again.
+!
+  implicit none
+
+  real(dp), intent(in) :: tnew, dt
+  logical, intent(in) :: shift_flux
+
+  integer :: i, k, ib, iface, ijp, ijn, ijb, inode, nInnerBase
+  real(dp) :: fx, fy, fz, are2, qn, vn, dmax, denf, uf, vf, wf, dx, dy, dz, fmax
+
+  ! 1.
+  if( shift_flux ) then
+    do i=1,numInnerFaces
+      flmass(i) = flmass(i) + flmass_grid(i)
+    enddo
+  endif
+
+  xo = x
+  yo = y
+  zo = z
+  volo = vol
+
+  k = 0
+  do ib=1,numBoundaries
+    if( .not. patch_moves(ib) ) cycle
+    do i=1,nfaces(ib)
+      iface = startFace(ib) + i
+      k = k + 1
+      xfo(k) = xf(iface)
+      yfo(k) = yf(iface)
+      zfo(k) = zf(iface)
+    enddo
+  enddo
+
+  ! 2.
+  do inode=1,numNodes
+    if( .not. nzone(inode) ) cycle
+    call mm_displacement( tnew, xini(inode), yini(inode), zini(inode), dx, dy, dz )
+    x(inode) = xini(inode) + dx
+    y(inode) = yini(inode) + dy
+    z(inode) = zini(inode) + dz
+  enddo
+
+  call mm_rigid_setup( tnew, dt )
+
+  nInnerBase = numInnerFaces - nAMIfaces
+
+  do i=1,numCells
+    if( ami_zone(i) ) call mm_rigid_point( xc(i), yc(i), zc(i) )
+  enddo
+
+  do iface=1,nInnerBase
+    if( .not. ami_zone( owner(iface) ) ) cycle
+    call mm_rigid_point( xf(iface), yf(iface), zf(iface) )
+    call mm_rigid_vector( arx(iface), ary(iface), arz(iface) )
+  enddo
+
+  do ib=1,numBoundaries
+    if( .not. patch_zone(ib) ) cycle
+    do i=1,nfaces(ib)
+      iface = startFace(ib) + i
+      call mm_rigid_point( xf(iface), yf(iface), zf(iface) )
+      call mm_rigid_vector( arx(iface), ary(iface), arz(iface) )
+    enddo
+  enddo
+
+  ! 3. Swept volumes (the faces of the supermesh have no nodes: zero), grid fluxes. Volumes of the cells are the same.
+  call mm_swept_volumes
+
+  do iface=1,numInnerFaces
+    ijp = owner(iface)
+    ijn = neighbour(iface)
+    denf = den(ijp) + facint(iface)*( den(ijn) - den(ijp) )
+    flmass_grid(iface) = denf/dt * flux_grid(iface)
+  enddo
+  do iface=numInnerFaces+1,numFaces
+    flmass_grid(iface) = den(owner(iface))/dt * flux_grid(iface)
+  enddo
+
+  ! 4.
+  k = 0
+  do ib=1,numBoundaries
+    if( .not. patch_moves(ib) ) cycle
+    do i=1,nfaces(ib)
+      iface = startFace(ib) + i
+      ijb = iBndValueStart(ib) + i
+      k = k + 1
+      fx = ( xf(iface) - xfo(k) )/dt
+      fy = ( yf(iface) - yfo(k) )/dt
+      fz = ( zf(iface) - zfo(k) )/dt
+      are2 = arx(iface)**2 + ary(iface)**2 + arz(iface)**2
+      qn = flux_grid(iface)/dt
+      vn = fx*arx(iface) + fy*ary(iface) + fz*arz(iface)
+      u(ijb) = fx + arx(iface)*( qn - vn )/are2
+      v(ijb) = fy + ary(iface)*( qn - vn )/are2
+      w(ijb) = fz + arz(iface)*( qn - vn )/are2
+    enddo
+  enddo
+
+  ! Faces other than the walls that move with the region sweep volume only if the region slides along them (plane, cylinder):
+  ! the report shows the largest swept volume of a boundary face that is not a moving wall.
+  fmax = 0.0_dp
+  do ib=1,numBoundaries
+    if( patch_moves(ib) ) cycle
+    do i=1,nfaces(ib)
+      fmax = max( fmax, abs( flux_grid( startFace(ib) + i ) ) )
+    enddo
+  enddo
+
+  dmax = maxval( sqrt( (x-xo)**2 + (y-yo)**2 + (z-zo)**2 ) )
+
+  ! 5. Supermesh of the interface for the new positions of the nodes.
+  call ami_update( .false. )
+
+  if( ami_changed ) then
+    call ami_remap_faces( flux_grid )
+    call ami_remap_faces( flmass_grid )
+    call ami_remap_faces( flmass )
+    if( allocated(flmasso) )   call ami_remap_faces( flmasso )
+    if( allocated(flmassoo) )  call ami_remap_faces( flmassoo )
+    if( allocated(flmassooo) ) call ami_remap_faces( flmassooo )
+  endif
+
+  ! Absolute mass flux through the supermesh faces from the velocity of the previous time level. Its grid flux is zero.
+  do iface=numInnerFaces-nAMIfaces+1,numInnerFaces
+    ijp = owner(iface)
+    ijn = neighbour(iface)
+    denf = den(ijp) + facint(iface)*( den(ijn) - den(ijp) )
+    uf = u(ijp) + facint(iface)*( u(ijn) - u(ijp) )
+    vf = v(ijp) + facint(iface)*( v(ijn) - v(ijp) )
+    wf = w(ijp) + facint(iface)*( w(ijn) - w(ijp) )
+    flmass(iface) = denf*( uf*arx(iface) + vf*ary(iface) + wf*arz(iface) )
+    flux_grid(iface) = 0.0_dp
+    flmass_grid(iface) = 0.0_dp
+  enddo
+
+  if( shift_flux ) then
+    do i=1,numInnerFaces
+      flmass(i) = flmass(i) - flmass_grid(i)
+    enddo
+  endif
+
+  write(6,'(a,es10.3,a,i0,a,l1,a,es9.2,a,es9.2,a,es9.2)') '  Sliding mesh: max node displacement = ', dmax, &
+       ',  supermesh faces ', nAMIfaces, ',  pairs changed ', ami_changed, ',  cell closure ', ami_closure, &
+       ',  max correction ', amiface(1)%dXmax, ',  swept volume of fixed boundary faces ', fmax
+
+end subroutine mm_step_sliding
+
 
 
 !***********************************************************************
