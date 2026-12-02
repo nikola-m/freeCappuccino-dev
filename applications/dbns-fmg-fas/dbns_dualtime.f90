@@ -6,36 +6,58 @@ module dbns_dualtime
 !
 ! Description:
 !   Physical time ('dual'): the BDF discretisation of  d(con)/dt = R(con)/vol  is
+!
 !       G(con) = R(con)/vol - ( a0 con + a1 con^n + a2 con^(n-1) )/dt = 0,
+!
 !   with variable-step BDF2 (w = dt/dt_old):  a0 = (1+2w)/(1+w), a1 = -(1+w), a2 = w^2/(1+w),
-!   or BDF1 (a0 = 1, a1 = -1, a2 = 0; always for the first step). The nonlinear system is solved by marching
+!   or BDF1 (a0 = 1, a1 = -1, a2 = 0; always for the first step). 
+!
+!   The nonlinear system is solved by marching
+!
 !       d(con)/dtau = P G(con)
+!
 !   in pseudo time with the 4-stage scheme (Jameson), alpha = 1/4, 1/3, 1/2, 1, and the point-implicit
 !   treatment of the physical-time term (Melson, Sanetrik & Atkins 1993):
+!
 !       con^(k) = con^(0) + alpha_k dtau* P [ R(con^(k-1))/vol - (a0 con^(0) + a1 con^n + a2 con^(n-1))/dt ],
+!
 !       dtau* = dtau / (1 + alpha_k a0 dtau/dt),
+!
 !   which keeps the pseudo-time scheme stable for dtau >> dt. 'steady' is the same without the BDF term (a0 = 0).
+!
 !   The pseudo time step is local (per cell, local_dtau = T) or global:
+!
 !       dtau = pseudo_cfl * vol / (1/2 sum_f lambda_f |S_f|),
+!
 !   lambda_f = |u_n|+c, or the preconditioned signal speed when preconditioning is on.
 !
 !   Low-Mach preconditioning (rank-one pressure scaling, dbns3d):
-!       P G = G + (M_r^2 - 1) r (l . G),   l = dp/dcon,  r = dcon/dp at constant entropy and velocity,
+!
+!       P G = G + (M_r^2 - 1) r (l . G),   
+!       l = dp/dcon,  
+!       r = dcon/dp at constant entropy and velocity,
 !       M_r = min(1, max(|u|/c, mach_floor, L_ref/(pi dt c))),
-!   L_ref = unsteady_lref (default: largest extent of the domain, 0: no bound); the last bound (dual time only) is the unsteady preconditioning of
-!   Venkateswaran & Merkle (AIAA 95-0078): for physical steps shorter than the acoustic transit time the
-!   preconditioner is switched off gradually, otherwise the sub-iterations stall.
+!
+!   L_ref = unsteady_lref (default: largest extent of the domain, 0: no bound); 
+!
+!   The last bound (dual time only) is the unsteady preconditioning of Venkateswaran & Merkle (AIAA 95-0078): 
+!   For physical steps shorter than the acoustic transit time the preconditioner is switched off gradually, 
+!   otherwise the sub-iterations stall.
+!
 !   In the (p, u, s) variables this multiplies only the pressure equation of the pseudo-time system by M_r^2,
 !   so the acoustic speed of the pseudo-time system becomes O(|u|) (Turkel 1987; Weiss & Smith 1995):
 !   all waves have similar speeds and the pseudo-time iterations converge independently of the Mach number.
-!   P is nonsingular, so the converged solution (G = 0) does not depend on it. The ACCURACY at low Mach
-!   number is a property of the spatial discretisation: use flux_scheme = 'ausm+up' or lowmach_fix = T.
+!
+!   P is nonsingular, so the converged solution (G = 0) does not depend on it. 
+!
+!   The ACCURACY at low Mach number is a property of the spatial discretisation: use flux_scheme = 'ausm+up' or lowmach_fix = T.
 !
 use types
 use geometry, only: numCells, vol, xc, yc, zc
 use dbns_parameters
 use dbns_fields, only: con, con0, conk, con_nm1, gres, res, specrad, specrad_pc
 use dbns_residual, only: compute_residual
+use dbns_lines, only: fine_lines, line_prepare, line_stage
 
 implicit none
 
@@ -191,11 +213,13 @@ subroutine pseudo_time_step(a0, a1, a2, dt, rnorm)
   real(dp), intent(out) :: rnorm
 
   real(dp), parameter :: alpha(4) = [ 0.25_dp, 1.0_dp/3.0_dp, 0.5_dp, 1.0_dp ]
-  real(dp), allocatable, save :: dtau(:), sdt(:)
+  real(dp), allocatable, save :: dtau(:), sdt(:), gsave(:,:)
   real(dp) :: dtau_min, fac
   integer :: inp, istage
+  logical :: uselines
 
-  if ( .not. allocated(dtau) ) allocate( dtau(numCells), sdt(numCells) )
+  if ( .not. allocated(dtau) ) allocate( dtau(numCells), sdt(numCells), gsave(nvar,numCells) )
+  uselines = fine_lines%nlines > 0
 
   conk = con     ! con^(0) of the pseudo step
 
@@ -228,6 +252,8 @@ subroutine pseudo_time_step(a0, a1, a2, dt, rnorm)
       ! Convergence measure: RMS of the unpreconditioned residual, each equation scaled by the cell state
       ! (den, den*c, den*E), so that the number is dimensionless and comparable between cases
       rnorm = residual_norm( numCells, con, gres )
+      ! Line-implicit cells: larger pseudo time step (off-line faces only) and the block matrices
+      if ( uselines ) call line_prepare( fine_lines, numCells, con, vol, a0, dt, mg_line_cfl, dtau )
     endif
 
     do inp = 1, numCells
@@ -235,12 +261,16 @@ subroutine pseudo_time_step(a0, a1, a2, dt, rnorm)
       sdt(inp) = fac*a0/dt
     enddo
 
+    if ( uselines ) gsave = gres
+
     if ( preconditioning ) call precondition( gres, sdt )
 
     do inp = 1, numCells
       fac = alpha(istage)*dtau(inp)/( 1.0_dp + sdt(inp) )
       con(:,inp) = conk(:,inp) + fac*gres(:,inp)
     enddo
+
+    if ( uselines ) call line_stage( fine_lines, numCells, vol, alpha(istage), gsave, conk, con )
 
   enddo
 

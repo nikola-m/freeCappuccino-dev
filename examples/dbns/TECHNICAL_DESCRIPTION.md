@@ -238,14 +238,33 @@ are those of `dbns`; the restart contains the fine solution only (the coarse lev
 restarts continue bit for bit.
 
 **Cost and limits.** A V(1,0) cycle with 4-5 levels costs about 1.5 fine sweeps, W(1,0) about 1.8, W(2,0) about 3 (measured).
-Average residual reduction per cycle: cavity 0.92 (V) / 0.82 (W), against 0.9974 per single-grid iteration. The smoother is
-explicit: on cells of high aspect ratio (airfoil boundary layer 400, C-grid wake 60) its pseudo step is set by the thin direction,
+Average residual reduction per cycle: cavity 0.92 (V) / 0.82 (W), against 0.9974 per single-grid iteration. The point smoother is
+explicit-like: on cells of high aspect ratio (airfoil boundary layer 400, C-grid wake 60) its pseudo step is set by the thin direction,
 error components along the long direction are neither damped nor coarsened, and the rate degrades: on the dual-time steps of the
 NACA 0012 C-grid W(2,0) reduces the residual by 0.90-0.93 per cycle (single grid 0.9995 per sweep), and when a step starts from
-an already small residual the first coarse-grid corrections raise it before it falls (factor 2 in the first 2-3 cycles). Over a
-whole developed step 25 W(2,0) cycles end at 0.74-0.80 of the starting residual, so the NACA dual-time steps are not converged
-(README: the oscillation of that run decays, which is not a reliable statement about the physical flow). Directional agglomeration alone
-does not help there (it was worse than isotropic on the C-grid: it coarsens only across the wake); the remedy in the literature is
-an implicit smoother along lines in the stiff direction (Mavriplis 1998). A scalar line-implicit stage (Rusanov-type line
-Jacobian, Thomas solves) was tried: it is stable only at reduced CFL and was slower than the explicit smoother (flat plate: W cycle
-820 against 524 cycles), so it is not part of the solver. Serial; the agglomeration is done once at start-up (not adapted).
+an already small residual the first coarse-grid corrections raise it before it falls (factor 2 in the first 2-3 cycles); 25 cycles end
+at 0.74-0.80 of the starting residual. Directional agglomeration alone does not help there (it was worse than isotropic on the C-grid).
+The remedy is the line-implicit smoother of the next section. Serial; the agglomeration is done once at start-up (not adapted).
+
+**Line-implicit smoother** (`mg_smoother = 'line'`, `dbns_lines.f90`; after Mavriplis 1998, Mavriplis & Pirzadeh 1999). *Lines:* on every
+level the faces get the weight w = |S|/d; a cell is a seed if max w / min w >= `mg_line_aniso` (= AR^2, default 8; cells are taken in
+order of decreasing anisotropy); a line grows through the strongest connection, accepted only if it is among the two strongest of the
+next cell and not weaker than half of the current cell's strongest. Cells without a line keep the point scheme. *Smoother:* the same
+4-stage Runge-Kutta, but stage k solves W^(k) = W^(0) + alpha_k M^-1 V G(W^(k-1)) on the line cells, with alpha = 1/4, 1/3, 1/2, 1 outside
+M and M = V ( P^-1/dtau + a0/dt I ) + J_line, block tridiagonal along each line (5 x 5 blocks), frozen at stage 1, factorised once per
+sweep (block Thomas, stage solves are back substitutions). J_line per link: half the central flux Jacobian dF_n/dW |S| in conservative
+variables, a dissipation 1/2 lambda_pc |S| P^-1 (lambda_pc = largest signal speed of the preconditioned system), and the thin-layer viscous
+term nu |S|/d on momentum and energy. A boundary face at the end of a line (normal within 60 deg of the line direction) adds the
+dissipation to the diagonal and, at walls, nu |S|/dn; other boundary faces are explicit. *Pseudo time step:* dtau = CFL V / (1/2
+sum over off-line faces (lambda + 2 nu/d) |S|) with CFL = `mg_line_cfl`, i.e. the CFL refers to the weak directions; never smaller than
+the point-scheme step and at most 1e4 times it. The multigrid, the first-order coarse operator and the dual-time terms are unchanged.
+The flux Jacobian is checked against finite differences (1e-10).
+
+Measured (dual-time NACA, 3-10 steps from the restart): rate 0.80-0.90 against 0.89-0.98, step-end residual 0.003-0.5 of the start
+against 0.05-1.1, at +40 % CPU per cycle (about 4 times fewer cycles for equal reduction). Steady flat plate: 269 against 525 cycles.
+Limits: stability. The steady plate needs `mg_line_cfl` <= 0.4-0.5 (0.7 diverges), the dual-time NACA runs at 1.0 (NaN at 1.5);
+the viscous part of M is smaller than the stiffness of the discrete viscous flux (doubling it in M helps), so M is not a full
+linearisation; the pressure force at walls and symmetry planes is not linearised separately (tried: worse). Unlimited convergence
+to `inner_tolerance` within 25 cycles is still not reached on the NACA steps (asymptotic rate 0.90-0.94). Needs `local_dtau = T`;
+with another time scheme than dual/steady the keyword is reset to 'point'. A scalar line stage (Rusanov-type Jacobian without P^-1
+in M) tried earlier needed CFL 0.3 and an over-relaxation of 2 and was slower than the point smoother; it was replaced by this block form.

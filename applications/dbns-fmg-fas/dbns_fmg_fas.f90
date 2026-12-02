@@ -86,7 +86,7 @@ call allocate_dbns_fields
 call initialize_dbns
 
 use_mg = .false.
-if ( mg_levels > 1 ) then
+if ( mg_levels > 1 .or. mg_smoother == 'line' ) then
   call mg_init
   use_mg = ( nlev > 1 )
 endif

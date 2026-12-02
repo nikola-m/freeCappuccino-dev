@@ -134,6 +134,9 @@ if a.unsteady > 0:
   mg_levels = 5
   mg_cycle = 'W'
   mg_pre = 2
+  mg_smoother = 'line'
+  mg_line_aniso = 8
+  mg_line_cfl = 1.0
 /
 '''.format(dt=a.unsteady, te=a.maxit + a.tunsteady))
     with open(os.path.join(a.case, 'dbns-unsteady.nml'), 'w') as f:

@@ -112,6 +112,10 @@ character(len=10) :: mg_prolongation = 'distance'   ! 'injection' | 'distance' (
 logical  :: mg_smooth_correction = .true.  ! volume-weighted averaging of the prolongated correction (Eq. 21)
 real(dp) :: mg_correction_factor = 1.0_dp ! relaxation factor of the prolongated coarse-grid correction
 real(dp) :: mg_coarse_cfl = -1.0_dp        ! pseudo CFL on the coarse levels (<0: pseudo_cfl)
+character(len=5) :: mg_smoother = 'point'  ! 'point' (point-implicit 4-stage) | 'line' (block line-implicit, Mavriplis)
+real(dp) :: mg_line_aniso = 8.0_dp         ! cells with max w / min w >= this (w = |S|/d, = AR^2) start a line
+integer  :: mg_line_levels = 99            ! the line smoother is used on the first mg_line_levels levels
+real(dp) :: mg_line_cfl = 0.4_dp          ! CFL of the line smoother in the weak (off-line) directions; <= 0: pseudo_cfl
 logical  :: mg_fmg = .false.               ! FMG-FAS: preliminary FAS stages starting on level mg_fmg_start
 integer  :: mg_fmg_start = 3               ! first (coarsest) top level of the FMG preliminary stage
 integer  :: mg_fmg_cycles = 100            ! max. FAS cycles per preliminary stage
@@ -146,6 +150,7 @@ namelist /dbns_input/ title, mesh_format, &
                       preconditioning, mach_floor, unsteady_lref, restart, restart_file, &
                       mg_levels, mg_agglomeration, mg_max_agg, mg_max_agg_bnd, mg_max_angle, mg_cycle, mg_pre, mg_post, &
                       mg_prolongation, mg_smooth_correction, mg_correction_factor, mg_coarse_cfl, &
+                      mg_smoother, mg_line_aniso, mg_line_cfl, mg_line_levels, &
                       mg_fmg, mg_fmg_start, mg_fmg_cycles, &
                       mg_fmg_tol, mg_write_levels, mg_verbose, &
                       monitor_interval, write_interval, write_times, &
@@ -262,6 +267,21 @@ subroutine read_dbns_input
   mg_levels = max( mg_levels, 1 )
   if ( .not. any( time_scheme == ['dual  ', 'steady'] ) ) mg_levels = 1
   if ( mg_coarse_cfl <= 0.0_dp ) mg_coarse_cfl = pseudo_cfl
+  select case ( mg_smoother )
+    case ( 'point', 'line' )
+    case default
+      write(*,'(a)') "  dbns: unknown mg_smoother '"//trim(mg_smoother)//"' (point, line)"
+      stop
+  end select
+  if ( mg_smoother == 'line' ) then
+    if ( .not. any( time_scheme == ['dual  ', 'steady'] ) ) mg_smoother = 'point'
+    if ( mg_smoother == 'line' .and. .not. local_dtau ) then
+      write(*,'(a)') "  dbns: mg_smoother = 'line' needs local_dtau = T"
+      stop
+    endif
+    if ( mg_line_cfl <= 0.0_dp ) mg_line_cfl = pseudo_cfl
+    mg_line_aniso = max( mg_line_aniso, 1.0_dp )
+  endif
   select case ( mg_agglomeration )
     case ( 'directional', 'isotropic' )
     case default
@@ -302,6 +322,8 @@ subroutine read_dbns_input
                                                          '  (<0: domain extent, 0: off)'
   endif
   if ( lowmach_fix ) write(*,'(4x,a)') 'lowmach_fix     = T'
+  if ( mg_smoother == 'line' ) write(*,'(4x,a,es9.2,a,f7.3)') 'line smoother    = block line-implicit, aniso >= ', &
+                                                           mg_line_aniso, ', CFL ', mg_line_cfl
   if ( mg_levels > 1 ) then
     write(*,'(4x,a,i0,a,a,a,i0,a,i0,a,a)') 'multigrid       = ', mg_levels, ' levels, ', mg_cycle, '(', mg_pre, ',', mg_post, &
                                           ') FAS, ', trim(mg_agglomeration)

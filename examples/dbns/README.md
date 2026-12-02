@@ -214,7 +214,20 @@ solution tends to a steady state with Cd = 0.0523, and the time average equals t
 sustained unsteadiness of the pressure-based runs, and it is not a test of it either: 25 W(2,0) cycles per step reduce the
 sub-iteration residual only to 0.74-0.80 of its value at the start of the step (`inner_tolerance` 1e-4 is never reached), so the
 dual-time steps are far from converged and act partly as damped pseudo-time steps; with 21 steps per period BDF2 also damps
-the mode. A conclusive run needs converged sub-iterations (more cycles, or a line-implicit smoother) and dt <= 0.0025 s - at
-least 4 times the 84 min of this one. The 6 % gap to the coupled solver mixes mesh (C- against O-grid), scheme and this
+the mode. A conclusive run needs converged sub-iterations (the line-implicit smoother below, `mg_smoother = 'line'`, is now available
+for this; this table was computed with the point smoother) and dt <= 0.0025 s - at least 4 times the 84 min of this one. The 6 % gap to the coupled solver mixes mesh (C- against O-grid), scheme and this
 damping. Equal-cost comparison on one dual step: 25 W(2,0) cycles (11.2 s) against 75 single-grid sweeps (11.1 s) - multigrid
 reduces the residual, the single grid leaves it at 1.09 of its start value.
+
+**Line-implicit smoother (`mg_smoother = 'line'`, `dbns-fmg-fas`).** Same dual steps (restart of this run, ten steps checked, `mg_line_aniso = 8`,
+`mg_line_cfl = 1.0`, W(2,0), 25 cycles per step; the full time history was not recomputed):
+
+| | point | line |
+|------|------|------|
+| residual reduction per cycle (cycles 5-25), steps 1-3 | 0.89 / 0.92 / 0.94 | 0.80 / 0.87 / 0.88 |
+| step end / start residual (cycle 25 / cycle 1), steps 1-3 | 0.048 / 1.08 / 0.75 | 0.003 / 0.30 / 0.20 |
+| same, steps 4-10 (range) | 0.43-1.09 | 0.10-0.52 |
+| CPU per step (10 steps) | 104 s | 149 s (+43 %) |
+
+Reaching the 0.2 reduction of step 3 would take about 140 point cycles, so the lines are about 4 times faster for the same reduction.
+Still not converged to `inner_tolerance` in 25 cycles (asymptotic rate 0.90-0.94 against 0.97-0.98). Steady flat plate (the laminar plate case used for the multigrid tests): 269 cycles / 8.6 s against 525 / 12.9 s with `mg_line_cfl = 0.4`.

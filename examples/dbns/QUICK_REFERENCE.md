@@ -37,6 +37,7 @@ Case: `polyMesh/{points,faces,owner,neighbour,boundary,size,cells}`, `0/U`, `0/p
 | | `mg_prolongation` ['distance' \| 'injection'], `mg_smooth_correction` [T], `mg_correction_factor` [1] | correction transfer (Eqs. 19-21 of Lygidakis et al. 2016) |
 | | `mg_coarse_cfl` [-1 = `pseudo_cfl`] | pseudo CFL on the coarse levels |
 | | `mg_fmg` [F], `mg_fmg_start` [3], `mg_fmg_cycles` [100], `mg_fmg_tol` [1e-2] | FMG start-up (steady): first level, max. cycles and residual drop per level |
+| | `mg_smoother` ['point' \| 'line'], `mg_line_aniso` [8], `mg_line_cfl` [0.4], `mg_line_levels` [99] | block line-implicit smoother in cells with anisotropy (AR^2) >= `mg_line_aniso`; CFL in the weak directions (0.4 steady; up to 1.0 dual); levels using lines. Needs `local_dtau = T`, steady or dual time |
 | | `mg_write_levels` [T], `mg_verbose` [F] | `agglomerate_L<l>` fields in the VTU files; residual of every level for every cycle (dual) |
 | output | `monitor_interval` [10] | line in `monitor_dbns` + stdout every N steps |
 | | `write_times` [none, up to 50] | VTU/.dat at these times (time step clipped to hit them) |
@@ -80,7 +81,7 @@ time_scheme='dual' dt_fixed=... preconditioning=.true. flux_scheme='roe' lowmach
 ! dbns-fmg-fas, steady (lid-driven cavity, flat plate):
 mg_levels=4..6  mg_cycle='W'  (defaults otherwise: V(1,0) cycles, isotropic agglomeration, distance prolongation + averaging)
 ! dbns-fmg-fas, dual time on stretched airfoil meshes (NACA 0012 C-grid, M = 0.02):
-mg_levels=5 mg_cycle='W' mg_pre=2 inner_iterations=25 unsteady_lref=0.0 slope_limiter='none' pseudo_cfl=0.7
+mg_levels=5 mg_cycle='W' mg_pre=2 inner_iterations=25 unsteady_lref=0.0 slope_limiter='none' pseudo_cfl=0.7 mg_smoother='line' mg_line_aniso=8 mg_line_cfl=1.0   (high aspect ratio, e.g. airfoil boundary layer)
 !   (25 cycles leave the sub-iteration residual at ~0.8: raise inner_iterations or lower dt for time accuracy)
 ! continue a run:
 restart=.true.   (t_end / max_steps can be raised; numerics may be changed, e.g. switch the limiter off)

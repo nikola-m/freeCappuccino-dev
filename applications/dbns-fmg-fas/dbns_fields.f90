@@ -4,11 +4,14 @@ module dbns_fields
 !   Field arrays of the density-based solver.
 !
 ! Description:
-!   Primitive fields follow the freeCappuccino layout: arrays of length numTotal = numCells+numBoundaryFaces.
-!   Positions 1..numCells hold cell-centre values. Position ijb = iBndValueStart(ib)+i (= numCells + boundary
-!   face number) holds the GHOST-CELL state of boundary face iface = startFace(ib)+i: the state "on the other side"
-!   of the boundary face, produced by the boundary condition (module dbns_boundary). In this way a boundary face
-!   is treated exactly as an inner face whose neighbour is ijb.
+!   Primitive fields follow the freeCappuccino layout: 
+!   arrays of length numTotal = numCells+numBoundaryFaces.
+!   Positions 1..numCells hold cell-centre values. 
+!   Position ijb = iBndValueStart(ib)+i (= numCells + boundary face number)
+!   holds the GHOST-CELL state of boundary face iface = startFace(ib)+i: the state "on the other side" of the boundary face,
+!   produced by the boundary condition (module dbns_boundary). 
+!   In this way a boundary face is treated exactly as an inner face whose neighbour is ijb.
+!
 !   Note: freeCappuccino gradient routines expect FACE values in the boundary positions; dbns passes them
 !   the face value 0.5*(phi(ijp)+phi(ijb)) through a work array (see dbns_residual:primitive_gradients).
 !

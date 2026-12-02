@@ -40,6 +40,7 @@ use geometry, only: numCells, numInnerFaces, numBoundaries, nfaces, startFace, o
                     arx, ary, arz, xf, yf, zf, xc, yc, zc, vol, bctype
 use dbns_parameters
 use dbns_fields, only: qbnd, Tbnd, agg_map
+use dbns_lines, only: line_set
 
 implicit none
 
@@ -62,6 +63,7 @@ type mg_level
   ! solution storage of the coarse levels (level 1 uses the global arrays of dbns_fields)
   real(dp), allocatable :: con(:,:), con_r(:,:), force(:,:), con0(:,:), con_nm1(:,:), conk(:,:), g(:,:)
   real(dp), allocatable :: res(:,:), specrad(:), specrad_pc(:), dtau(:), sdt(:)
+  type(line_set) :: lines                           ! lines of the block line-implicit smoother (levels >= 2)
 end type
 
 type(mg_level), allocatable, target :: lev(:)

@@ -41,6 +41,7 @@ use dbns_boundary, only: boundary_ghost
 use dbns_fields, only: con, con0, con_nm1
 use dbns_dualtime, only: dual_step_setup, dual_step_finish, pseudo_time_step, fine_operator, residual_norm, &
                          precondition_state
+use dbns_lines, only: fine_lines, build_lines, line_prepare, line_stage
 use dbns_agglomeration
 
 implicit none
@@ -58,11 +59,51 @@ contains
 subroutine mg_init
   implicit none
   call build_levels
+  if ( mg_smoother == 'line' ) call build_all_lines
   allocate( rn_level(nlev) )
   rn_level = 0.0_dp
   allocate( gfine(nvar,numCells) )
-  if ( nlev < 2 ) write(*,'(a)') '  multigrid: only one level could be built - single-grid iterations'
+  if ( nlev < 2 .and. mg_levels > 1 ) write(*,'(a)') '  multigrid: only one level could be built - single-grid iterations'
 end subroutine
+
+
+subroutine build_all_lines
+! Lines of the block line-implicit smoother on every level (level 1 in dbns_lines::fine_lines).
+  implicit none
+  integer :: l
+  logical, allocatable :: bempty(:), bwall(:)
+  write(*,'(a)') '  Line-implicit smoother (anisotropy >= '//trim(ftoa(mg_line_aniso))//'):'
+  do l = 1, min( nlev, mg_line_levels )
+    associate( L_ => lev(l) )
+      allocate( bempty(L_%nfb), bwall(L_%nfb) )
+      bempty = ( bctype(L_%bzone(1:L_%nfb)) == 'empty' )
+      bwall  = ( bctype(L_%bzone(1:L_%nfb)) == 'wall' )
+      if ( l == 1 ) then
+        call build_lines( fine_lines, L_%nc, L_%nfi, L_%own, L_%nei, L_%sf, L_%dpn, L_%nfb, L_%bown, bempty, bwall, &
+                          L_%bsf, L_%bdn, 'level 1' )
+      else
+        call build_lines( L_%lines, L_%nc, L_%nfi, L_%own, L_%nei, L_%sf, L_%dpn, L_%nfb, L_%bown, bempty, bwall, &
+                          L_%bsf, L_%bdn, 'level '//trim(itoa_(l)) )
+      endif
+      deallocate( bempty, bwall )
+    end associate
+  enddo
+  write(*,'(a)') ' '
+end subroutine
+
+
+function itoa_(i) result(s)
+  integer, intent(in) :: i
+  character(len=12) :: s
+  write(s,'(i0)') i
+end function
+
+
+function ftoa(x) result(s)
+  real(dp), intent(in) :: x
+  character(len=12) :: s
+  write(s,'(f0.1)') x
+end function
 
 
 !=======================================================================================================
@@ -75,6 +116,7 @@ subroutine mg_steady_iteration(rnorm)
   real(dp), intent(out) :: rnorm
   lev(1)%force = 0.0_dp
   call fas_cycle( 1, 1, 0.0_dp, 0.0_dp, 0.0_dp, 1.0_dp, rnorm )
+  if ( mg_verbose ) write(*,'(a,10es11.3)') '    residual of levels 1..: ', rn_level
 end subroutine
 
 
@@ -404,10 +446,20 @@ subroutine coarse_smooth(l, a0, a1, a2, dt, rnorm)
   real(dp), intent(out) :: rnorm
 
   real(dp), parameter :: alpha(4) = [ 0.25_dp, 1.0_dp/3.0_dp, 0.5_dp, 1.0_dp ]
+  real(dp), allocatable, save :: gsave(:,:)
   integer :: i, istage
   real(dp) :: fac, dmin
+  logical :: uselines
 
   associate( L_ => lev(l) )
+
+  uselines = L_%lines%nlines > 0
+  if ( uselines ) then
+    if ( allocated(gsave) ) then
+      if ( size(gsave,2) < L_%nc ) deallocate( gsave )
+    endif
+    if ( .not. allocated(gsave) ) allocate( gsave(nvar,L_%nc) )
+  endif
 
   L_%conk = L_%con
 
@@ -432,11 +484,14 @@ subroutine coarse_smooth(l, a0, a1, a2, dt, rnorm)
         L_%dtau = dmin
       endif
       rnorm = residual_norm( L_%nc, L_%con, L_%g )
+      if ( uselines ) call line_prepare( L_%lines, L_%nc, L_%con, L_%vol, a0, dt, mg_line_cfl, L_%dtau )
     endif
 
     do i = 1, L_%nc
       L_%sdt(i) = alpha(istage)*L_%dtau(i)*a0/dt
     enddo
+
+    if ( uselines ) gsave(:,1:L_%nc) = L_%g
 
     if ( preconditioning ) call precondition_state( L_%nc, L_%con, L_%g, L_%sdt )
 
@@ -444,6 +499,8 @@ subroutine coarse_smooth(l, a0, a1, a2, dt, rnorm)
       fac = alpha(istage)*L_%dtau(i)/( 1.0_dp + L_%sdt(i) )
       L_%con(:,i) = L_%conk(:,i) + fac*L_%g(:,i)
     enddo
+    if ( uselines ) call line_stage( L_%lines, L_%nc, L_%vol, alpha(istage), gsave(:,1:L_%nc), &
+                                     L_%conk, L_%con )
     do i = 1, L_%nc
       if ( .not. physical( L_%con(:,i) ) ) L_%con(:,i) = L_%conk(:,i)
     enddo

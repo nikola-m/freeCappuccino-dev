@@ -16,6 +16,7 @@ dbns_boundary.f90
 dbns_sgs.f90
 dbns_residual.f90
 dbns_time.f90
+dbns_lines.f90
 dbns_dualtime.f90
 dbns_agglomeration.f90
 dbns_multigrid.f90
