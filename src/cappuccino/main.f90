@@ -83,6 +83,8 @@ program cappuccino
   use simple_allspeeds, only: asimple, calc_simple_allspeeds
   use timescale
   use utils, only: show_logo, say_goodbye
+  use hemodynamic_inflow, only: pulsatile, inflow_apply
+  use wall_hemodynamics, only: hemo_accumulate
   
 #ifdef LIS
   use LIS_linear_solvers, only: lis_destroy_solver
@@ -155,6 +157,9 @@ program cappuccino
 
       ! Courant number report:
       call CourantNo
+
+      ! Pulsatile inflow: velocity and mass flux at inlets at the new time level.
+      if( hemodynamics .and. pulsatile ) call inflow_apply( time )
 
       ! Moving mesh: new nodal coordinates (RBF), swept volumes and new cell volumes (GCL), geometry, mass fluxes relative to grid.
       if( DynamicMesh ) call mm_advance
@@ -264,6 +269,9 @@ program cappuccino
 
           !  Observe change in values during simulation
           call log_monitored_values
+
+          ! Time integrals of wall shear stress (TAWSS, OSI) for hemodynamics
+          if ( hemodynamics ) call hemo_accumulate( timestep )
 
           if( twoPhase ) call clsvof_monitor
 

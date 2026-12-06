@@ -845,11 +845,18 @@ subroutine adjustMassFlow
   use parameters, only: flomas, small
   use geometry, only: numBoundaries, owner, bctype, nfaces, startFace, iBndValueStart, arx, ary, arz
   use variables, only: u,v,w,flmass,den
+  use hemodynamic_inflow, only: split_active, outflow_split
 
   implicit none
 
   integer :: i,ib,ijb,ijp,iface
   real(dp) :: flowo,fac
+
+  ! Prescribed flow split between the outlets for hemodynamics
+  if ( hemodynamics .and. split_active ) then
+    call outflow_split
+    return
+  endif
 
 
   ! Mass flow trough all inlet boundaries (prescribed in routine 'bcin') adds up to give 'flmass'.

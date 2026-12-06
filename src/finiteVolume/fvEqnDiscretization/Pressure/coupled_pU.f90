@@ -67,6 +67,7 @@ module coupled_pU
   use geometry
   use sparse_matrix
   use variables
+  use hemodynamic_inflow, only: split_active, outflow_split
   use velocity, only: calcuvw_assemble, updateVelocityAtBoundary, urfU
   use nablap, only: gradp_and_sources, pscheme
   use allspeeds
@@ -95,7 +96,11 @@ module coupled_pU
   real(dp) :: cpl_Ssuth = 110.4_dp     ! All speeds: Sutherland temperature S [K]
   integer  :: cpl_cflRamp = 0          ! All speeds: the pseudo CFL grows geometrically from 1 to cpl_pseudoCFL during the first cpl_cflRamp iterations
 
+  logical  :: cpl_rcInteriorOnly = .false. ! Deferred Rhie-Chow gradient term only on faces between cells without boundary faces
+  logical, allocatable, save :: rcdrop(:)  ! inner faces without the deferred term
+
   public :: coupled, calc_coupled_pU
+  public :: cpl_rcInteriorOnly
   public :: cpl_maxit, cpl_restart, cpl_tolRel, cpl_tolAbs, cpl_urfP, cpl_rebuild, cpl_contScale
   public :: cpl_rhoBlend, cpl_pseudoCFL, cpl_cflRamp, cpl_sutherland, cpl_Tref, cpl_Ssuth
   ! AMG parameters, re-exported so that read_input only needs this module
@@ -124,6 +129,7 @@ contains
 subroutine setup_coupled
   implicit none
   integer :: ib
+  logical, allocatable :: bcell(:)
 
   if ( numPeriodic > 0 ) then
     write(*,'(a)') 'Fatal error: block-coupled p-U solver does not support periodic boundaries yet.'
@@ -153,6 +159,27 @@ subroutine setup_coupled
   Eb = 0.0_dp
   pref_value = p(pRefCell)
 
+  ! > This segment adds robustness for bad meshes like in real aneurism case,
+  if ( cpl_rcInteriorOnly ) then
+    allocate( rcdrop(numInnerFaces) )
+    rcdrop = .false.
+
+    ! Robustness on tetrahedral meshes: the Gauss gradient of cells at the boundary (in particular with two boundary
+    ! faces) may make the lagged wide-stencil term unstable. It is dropped on all faces of boundary cells.
+    allocate( bcell(numCells) )
+    bcell = .false.
+    do ib=numInnerFaces+1,numInnerFaces+numBoundaryFaces
+      bcell(owner(ib)) = .true.
+    enddo
+
+    do ib=1,numInnerFaces
+      rcdrop(ib) = bcell(owner(ib)) .or. bcell(neighbour(ib))
+    enddo
+
+    write(6,'(2x,a,i0,a,i0)') 'Rhie-Chow deferred term dropped on inner faces: ', count(rcdrop), ' of ', numInnerFaces
+    deallocate( bcell )
+  endif
+
   if ( compressible ) then
     allocate( Vs(numInnerFaces), Edc(numInnerFaces), Vsb(numBoundaryFaces), wsum(numCells) )
     Vs = 0.0_dp; Edc = 0.0_dp; Vsb = 0.0_dp; wsum = 0.0_dp
@@ -176,6 +203,12 @@ subroutine scale_outlet_flux
   implicit none
   integer :: i, ib, ijp, ijb, iface
   real(dp) :: flowo, fac
+
+  ! Prescribed flow split between the outlets for hemodynamics
+  if ( hemodynamics .and. split_active ) then
+    call outflow_split
+    return
+  endif
 
   flowo = 0.0_dp
   do ib=1,numBoundaries
@@ -332,8 +365,9 @@ subroutine calc_coupled_pU
       !
       ! All speeds: upwind density, Newton linearisation of rho_up * Vn, deferred central density correction
       !
-      capv = -Dpu*Df(i)                      ! volume flux coefficient of (p_N - p_P), < 0
-      Evv  = -capv*gdotd                     ! deferred part of the volume flux
+      capv = -Dpu*Df(i)                                        ! volume flux coefficient of (p_N - p_P), < 0
+      if ( cpl_rcInteriorOnly .and. rcdrop(i) ) gdotd = 0.0_dp ! Annihilate the gdotd term
+      Evv  = -capv*gdotd                                       ! deferred part of the volume flux
 
       ui = u(ijp) + lam*(u(ijn)-u(ijp))
       vi = v(ijp) + lam*(v(ijn)-v(ijp))
@@ -360,6 +394,8 @@ subroutine calc_coupled_pU
       dene = rhou
       cap  = rhou*capv                       ! < 0
     endif
+
+    if ( cpl_rcInteriorOnly .and. rcdrop(i) ) gdotd = 0.0_dp ! Annihilate the gdotd term
 
     Ef(i) = -cap*gdotd                       ! explicit (deferred) part of the face flux
 

@@ -1,4 +1,7 @@
 #!/bin/bash
 make clean execut=bin/cappuccino
-make clean execut=test/testFieldOperations/testFieldOperations
-make clean execut=bin/decomposition
+#make clean execut=test/testFieldOperations/testFieldOperations
+#make clean execut=bin/decomposition
+make clean execut=bin/dbns
+make clean execut=bin/dbns-fmg-fas
+make clean execut=bin/elasticity

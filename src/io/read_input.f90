@@ -19,6 +19,7 @@ subroutine read_input_file
                               pamg_theta, pamg_coarse_size, &
                               pamg_nu1, pamg_nu2, pamg_max_levels, pamg_restart, pamg_verbose
   use coupled_pU, only: coupled, cpl_maxit, cpl_restart, cpl_tolRel, cpl_tolAbs, cpl_urfP, cpl_rebuild, cpl_contScale, &
+                        cpl_rcInteriorOnly, &
                         cpl_rhoBlend, cpl_pseudoCFL, cpl_cflRamp, &
                         cpl_sutherland, cpl_Tref, cpl_Ssuth, &
                         amg_verbose, amg_smoother, amg_cycle, amg_theta, amg_coarse_size, amg_nu1, amg_nu2, amg_ccf
@@ -35,6 +36,9 @@ subroutine read_input_file
                       muplastic, muzero, muinfty, lamtime, acy,&    
                       calcVis, urfVis, non_newtonian_model
   use monitors
+  use hemodynamic_inflow, only: inflow_name, inflow_Q, inflow_profile, inflow_waveform, inflow_period, inflow_nharm, &
+                                inflow_mu, outflow_name, outflow_fraction
+  use wall_hemodynamics, only: wss_calc, wss_start, wss_roi_center, wss_roi_radius, wss_low
   use ami, only: ami_patchA, ami_patchB, ami_tol, ami_cosMin, ami_gap, ami_epsArea, ami_search, ami_verbose, &
                  ami_slide, ami_slide_side
   use clsvof, only: twoPhase, cl_rho1, cl_rho2, cl_mu1, cl_mu2, cl_sigma, cl_eps, cl_band, cl_nReinit, cl_cfl, cl_fmin, &
@@ -254,6 +258,7 @@ subroutine read_input_file
         cpl_urfP, &           ! Under-relaxation of the pressure update (1 = none).
         cpl_rebuild, &        ! Rebuild AMG aggregates every cpl_rebuild outer iterations.
         cpl_contScale, &      ! Scaling of the continuity rows.
+        cpl_rcInteriorOnly, & ! Drop the deferred Rhie-Chow term on faces of boundary cells (tetrahedral meshes).
         cpl_rhoBlend, &       ! All speeds: weight of the deferred central density correction (0 = upwind density).
         cpl_pseudoCFL, &      ! All speeds: pseudo-time CFL in the continuity equation (0 = off).
         cpl_cflRamp, &        ! All speeds: iterations of the geometric ramp of the pseudo CFL from 1 to cpl_pseudoCFL.
@@ -351,6 +356,24 @@ subroutine read_input_file
         ami_verbose, &        ! Report in detail; verify the advancing front against the search of all pairs.
         ami_slide, &          ! Sliding interface: the region on the side ami_slide_side moves as a rigid body (mm_motion rotate, translate).
         ami_slide_side, &     ! Side of the interface that moves: 'A' or 'B'.
+        !
+        ! Vascular flows: prescribed inflow (hemodynamic_inflow), outlet flow split, wall indices (wall_hemodynamics)
+        !
+        hemodynamics, &       ! True/False, declared in parameters (default is False), switches-on hemodynamics specific things.
+        inflow_name, &        ! Names of the inlets with prescribed flow rate.
+        inflow_Q, &           ! Mean volumetric flow rate into the domain [m3/s].
+        inflow_profile, &     ! plug, parabolic or womersley.
+        inflow_waveform, &    ! Files with the periodic waveform (t/T, q) of each inlet; empty = steady.
+        inflow_period, &      ! Period [s].
+        inflow_nharm, &       ! Number of harmonics.
+        inflow_mu, &          ! Viscosity of the Womersley number [Pa s].
+        outflow_name, &       ! Names of outlets with prescribed flow fraction.
+        outflow_fraction, &   ! Fraction of the total inflow.
+        wss_calc, &           ! Write WSS vector (and TAWSS, OSI, RRT in unsteady runs) True/False.
+        wss_start, &          ! Time at which averaging starts [s].
+        wss_roi_center, &     ! Center of a spherical region of interest.
+        wss_roi_radius, &     ! Its radius (0 = off).
+        wss_low, &            ! Threshold of low WSS [Pa].
         !
         ! Reference values for reporting forces, fluxes, and coefficients.
         !

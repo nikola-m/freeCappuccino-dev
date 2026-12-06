@@ -1,0 +1,2 @@
+#!/bin/sh
+rm -rf polyMesh 0 vtk monitor* restart* statistics wss_accum wall_hemodynamics.dat openings.dat __pycache__

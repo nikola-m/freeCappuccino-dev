@@ -27,6 +27,7 @@ subroutine writefiles
   use clsvof, only: twoPhase, vof, lsf, kappa
   use phase_change, only: phaseChange, pc_fl
   use velocity, only: calc_wall_shear
+  use wall_hemodynamics, only: hemo_write_patch, hemo_report
   use node_interpolation, only: interpolate_to_nodes
   use moving_mesh, only: DynamicMesh, mm_write_points
 
@@ -330,11 +331,13 @@ subroutine writefiles
     if ( bctype(ib) == 'wall' ) then
 
       istart = iWall
-      iend = iWall + nFaces(ib)
+      iend = iWall + nFaces(ib) - 1
 
       call vtu_write_XML_scalar_field_boundary ( output_unit, 'ypl', ypl, iWall, iend )
 
       call vtu_write_XML_scalar_field_boundary ( output_unit, 'tau', tau, iWall, iend )
+
+      if ( hemodynamics ) call hemo_write_patch( output_unit, ib, iWall-1 )
 
       iWall = iWall + nFaces(ib)
 
@@ -372,6 +375,7 @@ subroutine writefiles
 
   enddo ! Boundary loop
 
+  if ( hemodynamics ) call hemo_report
 
 end subroutine
 

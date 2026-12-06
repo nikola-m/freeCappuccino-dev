@@ -32,6 +32,8 @@ subroutine init
   use coupled_pU, only: coupled
   use moving_mesh, only: DynamicMesh, mm_init, mm_unsupported
   use wall_distance
+  use hemodynamic_inflow, only: inflow_init, inflow_apply
+  use wall_hemodynamics, only: wss_calc, hemo_init
   use node_interpolation
 
 #ifdef LIS
@@ -176,7 +178,16 @@ subroutine init
 
     ! > Wall effective viscosity
     visw = viscos  
+
+
+  ! Inlets with prescribed flow rate and velocity profile, outlet flow split (module hemodynamic_inflow).
+  ! Needs density (den) already set.
+  if ( hemodynamics ) then
+    call inflow_init
+    call inflow_apply( 0.0_dp )
+  endif
   
+
 !%%%%%%%
 !******* Initialization of mass fluxes at inner and boundary faces ******
 !
@@ -197,6 +208,8 @@ subroutine init
     flmass(i) = den(ijp)*(arx(i)*ui+ary(i)*vi+arz(i)*wi)
 
   enddo
+
+  flomas = 0.0_dp   ! summed over all inlets below
 
   ! Initialize mass flow over inlet faces
   do ib=1,numBoundaries
@@ -287,6 +300,16 @@ subroutine init
 ! > Read Restart File And Set Field Values
 !
   if(lread) call readfiles
+
+  ! Unsteady run started from a steady solution (time = 0): old time level equals the initial field.
+  ! TODO check this logic, after steady solution time is not allways zero
+  if( lread .and. ltransient .and. time == 0.0_dp ) then
+    uo = u
+    vo = v
+    wo = w
+  endif
+
+  if( hemodynamics .and. wss_calc ) call hemo_init
 
 
 !

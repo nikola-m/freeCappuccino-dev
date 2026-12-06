@@ -60,6 +60,7 @@ modify_viscosity_inlet.f90
 mhd.f90
 asm_stress_terms.f90
 heatflux_source.f90
+hemodynamic_inflow.f90
 faceflux_mass.f90
 calcheatflux.f90
 continuityErrors.f90
@@ -81,6 +82,7 @@ CourantNo.f90
 constant_mass_flow_forcing.f90
 create_fields.f90
 rheology.f90
+wall_hemodynamics.f90
 monitors.f90
 laplacian.f90
 timescale.f90

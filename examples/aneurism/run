@@ -1,0 +1,9 @@
+#!/bin/sh
+# Steady solution followed by the pulsatile simulation. Run from this directory after 'make' in the repository root.
+set -e
+CAP=${CAP:-../../bin/cappuccino}
+python3 prepare_case.py
+rm -f wall_hemodynamics.dat openings.dat wss_accum
+$CAP input-steady.nml monitor-steady restart
+cp restart restart-steady
+$CAP input-womersley.nml monitor-womersley restart

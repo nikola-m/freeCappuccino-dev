@@ -11,6 +11,7 @@ subroutine write_restart_files
   use statistics
   use clsvof, only: twoPhase, clsvof_write_restart
   use phase_change, only: phaseChange, pc_write_restart
+  use wall_hemodynamics, only: hemo_write_restart
 
   implicit none
 
@@ -20,9 +21,9 @@ subroutine write_restart_files
 !***********************************************************************
 !
 
-!--------------------------------------------------------------
-!    [ Writing restart file]
-!--------------------------------------------------------------
+  !--------------------------------------------------------------
+  !    [ Writing restart file]
+  !--------------------------------------------------------------
   call get_unit ( file_unit )
 
   open(unit=file_unit,file=restart_file,form='unformatted')
@@ -67,9 +68,17 @@ subroutine write_restart_files
   rewind file_unit
   close (file_unit)
 
-!--------------------------------------------------------------
-!    [ Writing of the statistics restart file]
-!--------------------------------------------------------------
+
+  if ( hemodynamics ) call hemo_write_restart
+
+  if( twoPhase ) call clsvof_write_restart
+
+  if( phaseChange ) call pc_write_restart
+
+
+  ! --------------------------------------------------------------
+  !    [ Writing of the statistics restart file]
+  ! --------------------------------------------------------------
   if (ltransient) then
 
     call get_unit ( file_unit )
@@ -85,10 +94,6 @@ subroutine write_restart_files
     close (file_unit)
 
   endif
-
-  if( twoPhase ) call clsvof_write_restart
-
-  if( phaseChange ) call pc_write_restart
 
   write(6,'(a)') ' '
   write(6,'(a)') ' =*=*= Simulation restart files have been written! =*=*='

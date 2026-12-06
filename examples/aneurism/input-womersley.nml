@@ -1,0 +1,91 @@
+&input_parameters
+              title = 'Cerebral aneurysm, pulsatile (Womersley) flow, Carreau-Yasuda blood'
+        mesh_format = 'nativeMesh'
+              lread = T
+              ltest = F
+!
+! Velocity (block-coupled p-U solver; SIMPLE and PISO are then ignored)
+!
+              calcU = T
+              calcP = T
+            coupled = T
+               urfU = 0.95, 0.95, 0.95
+               gdsU = 1.0
+           cSchemeU = 'linearUpwind'
+           dSchemeU = 'skewness'
+            pscheme = 'linear'
+          cpl_maxit = 60
+        cpl_restart = 30
+         cpl_tolRel = 0.02
+         cpl_tolAbs = 1e-18
+        cpl_rebuild = 20
+ cpl_rcInteriorOnly = T          ! needed for stability on this tetrahedral mesh, see README
+       amg_smoother = 'ilu0'
+          amg_cycle = 2
+!
+! Blood: density and Carreau-Yasuda viscosity (Cho & Kensey / Gijsen parameters, 37 C)
+!
+          TurbModel = 'none'
+             densit = 1060.0
+             viscos = 0.0035
+            calcVis = T
+ non_newtonian_model = 'CarreauYasuda'
+             muzero = 0.16
+            muinfty = 0.0035
+            lamtime = 8.2
+               npow = 0.2128
+                acy = 0.64
+             urfVis = 1.0
+! Alternative: Casson model with Papanastasiou regularization (yield stress 4 mPa)
+! non_newtonian_model = 'CassonPapanastasiou', Tau_0 = 0.004, muplastic = 0.0035, megp = 100.0
+!
+! Numerics
+!
+              gauss = F
+              lstsq = T
+            limiter = 'no-limit'
+           pRefCell = 183516       ! pressure pinned in the aneurysm sac, not in a narrow branch
+             SIMPLE = F
+              ncorr = 1
+              npcor = 1
+          tolerance = 1e-8
+!
+! Hemodynamics
+!
+       hemodynamics = T  ! Switch on the hemodynamics modules
+!
+! Inflow: INF2 (internal carotid like, d = 4.8 mm) 4.1 ml/s, INF1 (vertebrobasilar like) 1.3 ml/s
+!
+     inflow_name(1) = 'INF2',  inflow_Q(1) = 4.1e-6
+     inflow_name(2) = 'INF1',  inflow_Q(2) = 1.3e-6
+     inflow_profile = 'womersley'
+!
+! Outflow split: Murray's law, fraction ~ d^3 (d = 1.52, 2.66, 1.07 mm)
+!
+    outflow_name(1) = 'PRO1',  outflow_fraction(1) = 0.149
+    outflow_name(2) = 'PRO2',  outflow_fraction(2) = 0.799
+    outflow_name(3) = 'PRO3',  outflow_fraction(3) = 0.052
+ inflow_waveform(1) = 'waveform_ica.dat'
+ inflow_waveform(2) = 'waveform_va.dat'
+      inflow_period = 0.9
+       inflow_nharm = 10
+          inflow_mu = 0.0035
+!
+! Wall shear stress output; region of interest = aneurysm sac (sphere)
+!
+           wss_calc = T
+     wss_roi_center = -0.012, 0.0195, 0.078
+     wss_roi_radius = 0.0095
+            wss_low = 0.4
+          wss_start = 1.8          ! average over the third cycle
+!
+! Unsteady: 3 cycles of 900 steps, restarted from the steady solution (file 'restart')
+!
+         ltransient = T
+               bdf2 = T
+                bdf = F
+           TIMESTEP = 1.0e-3
+            NUMSTEP = 2700
+             NZAPIS = 45           ! 20 outputs per cycle
+              MAXIT = 5
+/

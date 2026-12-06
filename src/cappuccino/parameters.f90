@@ -47,12 +47,14 @@ module parameters
     
   ! Logicals, mostly read from simulation-input file:
   logical :: lturb,lread,lwrite,ltest   ! turbulent simulation, read restart file, write restart file, print residual of the linear solver,.,..      
-  logical :: ltransient                 ! LTRANSIENT is TRUE for transient (non-stationary) simulations              
+  logical :: ltransient = .false.       ! LTRANSIENT is TRUE for transient (non-stationary) simulations              
   logical :: lasm = .false., lsgdh, lggdh, lafm      ! algebraic stress model or LES, simple gradient or generalized gradient hypothesis, algerbaic flux model
   logical :: bdf,bdf2,bdf3,cn           ! control for the time-stepping algorithm
-  logical :: simple,piso                ! control for the velocity-pressure coupling algorithm
-  logical :: compressible               ! If true together with SIMPLE, then pressure based algorithm for all speeds is activated.
-  logical :: const_mflux                ! control for constant flow rate 
+  logical :: simple = .false.           ! control for the velocity-pressure coupling algorithm (SIMPLE algorithm)
+  logical :: piso = .false.             ! control for the velocity-pressure coupling algorithm (PISO algorithm)
+  logical :: compressible = .false.     ! If true together with SIMPLE, then pressure based algorithm for all speeds is activated.
+  logical :: hemodynamics = .false.     ! Turn on the functions used for hemodynamics: hemodynamic_inflow, wall_hemodynamics. Set in input nml file.
+  logical :: const_mflux  = .false.     ! control for constant flow rate 
 
 
   integer :: ncorr = 1               ! PISO control parameter: no. of Piso corrections.
