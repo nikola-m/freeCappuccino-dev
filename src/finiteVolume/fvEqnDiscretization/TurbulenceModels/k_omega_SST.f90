@@ -2,12 +2,26 @@ module k_omega_SST
 !
 ! Implementation of k-omega Shear Stress Transport (SST) two equation turbulence model.
 !
+! The transport equations are assembled and solved by the engine of 'turb_transport', the wall treatment is in 'turb_wall'
+! (Menter's automatic wall treatment). This module provides what is specific to the SST model:
+!
+!    k:      P_k - rho beta* k omega                               (P_k limited to 10 beta* rho k omega)
+!    omega:  alpha P_k/nu_t - rho beta omega^2 + 2(1-F1) rho sigma_w2 (grad k . grad omega)/omega
+!
+! with the blending function F1, the eddy viscosity mu_t = rho a1 k/max(a1 omega, S F2), and the model coefficients.
+! It is organised so that the models that differ from SST in a term only can use it:
+!
+!    sst_blending, sst_production, sst_solve( kdest )     - DDES, IDDES: the destruction of k, rho k^3/2/l, with the hybrid
+!                                                           length scale l instead of rho beta* k omega (optional argument),
+!    the coefficients 'sstc'                              - EARSM k-omega (different constants, cross-diffusion term),
+!                                                           which also computes its own production.
+!
 ! REFERENCES:
 !     * ANSYS FLUENT Theory Guide
 !     * Menter, F. R., "Two-Equation Eddy-Viscosity Turbulence Models for Engineering Applications",
-!       AIAA Journal, Vol. 32, No. 8, August 1994, pp. 1598-1605. 
+!       AIAA Journal, Vol. 32, No. 8, August 1994, pp. 1598-1605.
 !     * Menter, F. R., Kuntz, M., and Langtry, R., "Ten Years of Industrial Experience with the SST Turbulence Model",
-!       Turbulence, Heat and Mass Transfer 4, ed: K. Hanjalic, Y. Nagano, and M. Tummers, Begell House, Inc., 2003, pp. 625 - 632. 
+!       Turbulence, Heat and Mass Transfer 4, ed: K. Hanjalic, Y. Nagano, and M. Tummers, Begell House, Inc., 2003, pp. 625 - 632.
 !
   use types
   use parameters
@@ -15,946 +29,369 @@ module k_omega_SST
   use variables
   use gradients
   use TurbModelData, only: TurbModel
-  use scalar_fluxes, only: facefluxsc
+  use turb_transport
+  use turb_wall
 
   implicit none
 
   logical :: LowRe = .false. ! Has to be set in calling routine or in main program.
 
-  ! Turbulence model constants 
-  real(dp), parameter :: BETTAST=0.09_dp   
-  real(dp), parameter :: SIGMK1=0.85_dp
-  real(dp), parameter :: SIGMK2=1.0_dp
-  real(dp), parameter :: SIGMOM1=0.5_dp
-  real(dp), parameter :: SIGMOM2=0.856_dp
-  real(dp), parameter :: BETAI1=0.075_dp
-  real(dp), parameter :: BETAI2=0.0828_dp
-  real(dp), parameter :: A1=0.31_dp
+  ! Model coefficients which differ between the members of the SST family (the EARSM models set them)
+  type :: sst_coefficients
+    real(dp) :: sigmk1, sigmk2, sigmom1, sigmom2, betai1, betai2, alpha1, alpha2
+    logical  :: wj_crossdiff  ! Cross-diffusion term of the Wallin-Johansson EARSM, (0.4+0.6 F1) rho/omega max( grad k . grad omega, 0 )
+  end type
 
-! SST-1994 coefficients
-!  ALPHA1=(BETAI1/BETTAST)-CAPPA**2/(SQRT(BETTAST)*SIGMAOM1)
-!  ALPHA2=(BETAI2/BETTAST)-CAPPA**2/(SQRT(BETTAST)*SIGMAOM2)
+  ! SST-2003 coefficients. (SST-1994: alpha_i = beta_i/beta* - kappa^2/(sqrt(beta*) sigma_wi); the first value of the 2003 version
+  ! is higher by approximately 0.43 %, the second lower by less than 0.08 %.)
+  type(sst_coefficients) :: sstc = sst_coefficients( 0.85_dp, 1.0_dp, 0.5_dp, 0.856_dp, &
+                                                      0.075_dp, 0.0828_dp, 5.0_dp/9.0_dp, 0.44_dp, .false. )
 
-! SST-2003 coefficients. The first is higher than the original constant
-! definition by approximately 0.43%, and the second is lower by less than 0.08%. 
-  real(dp), parameter :: ALPHA1=5./9.0_dp
-  real(dp), parameter :: ALPHA2=0.44_dp
-
+  ! Turbulence model constants
+  real(dp), parameter :: BETTAST = 0.09_dp
+  real(dp), parameter :: A1 = 0.31_dp
   real(dp), parameter :: C3 = 1.44_dp
 
   ! Derived constants
   real(dp), parameter :: CMU25 = sqrt(sqrt(BETTAST))
-  real(dp), parameter :: CMU75 = cmu25**3
 
-  real(dp), dimension(:), allocatable :: fsst
+  real(dp), dimension(:), allocatable :: fsst                 ! Blending function F1
+  real(dp), dimension(:), allocatable :: suv, spv, dif, fixval
+  logical, dimension(:), allocatable :: fixed
 
-  private 
+  abstract interface
+    function sst_kdest_interface( inp ) result( c )
+      import :: dp
+      integer, intent(in) :: inp
+      real(dp) :: c   ! Implicit coefficient of the destruction of k per unit volume, D_k = c k;  rho beta* omega for SST.
+    end function
+  end interface
+
+  private
 
   public :: LowRe
   public :: modify_viscosity_k_omega_sst
   public :: modify_viscosity_inlet_k_omega_sst
-  public :: modify_mu_eff ! Eddy viscosity with automatic wall treatment - reused by the transition model
+  public :: modify_mu_eff ! Eddy viscosity with automatic wall treatment - reused by the transition model and DDES/IDDES
+  public :: sst_coefficients, sstc, sst_kdest_interface
+  public :: sst_bettast, sst_cmu25
+  public :: sst_blending, sst_production, sst_solve, sst_f1, sst_max_edge_length
+
+  real(dp), parameter :: sst_bettast = bettast
+  real(dp), parameter :: sst_cmu25 = cmu25
 
 contains
 
 
-!***********************************************************************
-!
 subroutine modify_viscosity_k_omega_sst()
-!
-!***********************************************************************
 !
 ! Main module routine to solve turbulence model equations and update effective viscosity.
 !
-!***********************************************************************
-
   implicit none
 
-  if(.not.allocated(fsst)) then
-
-    allocate(fsst(numTotal))
-
-    write(*,'(a)') ' '
-    write(*,'(a)') '  **Allocated SST blending function.'
-    write(*,'(a)') ' '
-    
-  endif
-
-  call calcsc(TE,dTEdxi,1) ! Assemble and solve turbulence kinetic energy eq.
-  call calcsc(ED,dEDdxi,2) ! Assemble and solve specific dissipation rate (omega [1/s]) of tke eq.
+  call sst_blending    ! F1 first, then k and omega
+  call sst_production
+  call sst_solve
   call modify_mu_eff
 
 end subroutine
 
 
-!***********************************************************************
-!
-subroutine calcsc(fi,dfidxi,ifi)
-!
-!***********************************************************************
-!
-!  Discretization of scalar equation
-!
-!***********************************************************************
-
-  use sparse_matrix
-  use linear_solvers
-  
+pure function sst_f1( inp ) result( f1 )
   implicit none
+  integer, intent(in) :: inp
+  real(dp) :: f1
+  f1 = fsst(inp)
+end function
 
-  integer, intent(in) :: ifi
-  real(dp), dimension(numTotal) :: fi
-  real(dp), dimension(3,numCells) :: dfidxi
 
+subroutine sst_blending
 !
-! Local variables
+! Menter's F1 blending function.
 !
-  integer :: i, k, inp, ijp, ijn, ijb, iwall
-  integer :: iper, l, ib, iface, if, iftwin
-  real(dp) :: prtr, prtr_ijp, prtr_ijn, apotime, const, urfrs, urfms
-  real(dp) :: utp, vtp, wtp, utn, vtn, wtn
-  real(dp) :: genp, genn
-  real(dp) :: uttbuoy, vttbuoy, wttbuoy
-  real(dp) :: cap, can, suadd
-  real(dp) :: off_diagonal_terms
-  real(dp) :: are,nxf,nyf,nzf,vnp,xtp,ytp,ztp,ut2
-  real(dp) :: viss,viste,dcoef
-  real(dp) :: fimax,fimin
-  real(dp) :: wldist,domegapl,ksi,tmp                            
-  real(dp) :: dtedx,dtedy,dtedz,deddx,deddy,deddz
-  real(dp) :: alphast,alphasst,bettasst,domega,vist
-  real(dp) :: wlog,wvis
-  ! real(dp) :: W_S,Ri,F4
-  real(dp) :: gam, urf, tolAbs, tolRel
-  integer :: maxiter
-  character( len=12 ) :: lSolver 
-
-! Variable specific coefficients:
-  gam = TurbModel%Scalar(ifi)%gds
-  urf = TurbModel%Scalar(ifi)%urf
-  lSolver = TurbModel%Scalar(ifi)%lSolver 
-  maxiter = TurbModel%Scalar(ifi)%maxiter
-  tolAbs = TurbModel%Scalar(ifi)%tolAbs
-  tolRel = TurbModel%Scalar(ifi)%tolRel
-
-! Calculate gradient: 
-  call grad(fi,dfidxi)
-
-! Initialize coef and source arrays
-  a = 0.0_dp
-  su = 0.0_dp
-  sp = 0.0_dp
-
+! It is needed by the k equation (diffusion coefficient, hybrid length scale) as well as by the omega equation, so it has to be
+! evaluated BEFORE the k equation is assembled. (It used to be computed inside the omega branch, i.e. after the k equation:
+! the k equation used F1 of the previous iteration and, in the very first call, an uninitialised array.)
 !
-! CALCULATE SOURCE TERMS INTEGRATED OVER VOLUME
-!
+  implicit none
+  integer :: inp
+  real(dp) :: wldist, domegapl, ksi
 
-  ! TKE volume source terms
-  if(ifi.eq.1) then
+  if ( .not. allocated(fsst) ) then
+    allocate( fsst(numTotal) )
+    fsst = 0.0_dp
+    write(*,'(a)') ' '
+    write(*,'(a)') '  **Allocated SST blending function.'
+    write(*,'(a)') ' '
+  endif
 
-
-  !=========================================================
-  ! STANDARD PRODUCTION
-  ! Note: 
-  !   In find_strain_rate we calculate strain rate as:
-  !   S = sqrt (2*Sij*Sij).
-  !=========================================================
+  call grad(te,dTEdxi)
+  call grad(ed,dEDdxi)
 
   do inp=1,numCells
 
-    gen(inp)=abs(vis(inp)-viscos)*magStrain(inp)*magStrain(inp)
-
-    ! PRODUCTION LIMITER FOR SST AND SAS MODELS:
-    ! 10*bettainf=10*0.09=0.9
-    ! High-Re version...............................................................
-      gen(inp)=min(gen(inp),0.9_dp*den(inp)*te(inp)*ed(inp))        
-
-      if (LowRe) then
-      ! Low-Re version of Wilcox and SST k-omega......................................
-        tmp=10*bettast*(4./15.0_dp+(den(inp)*te(inp)/(8.0_dp*viscos*ed(inp)))**4) & !
-                      /(1.0_dp    +(den(inp)*te(inp)/(8.0_dp*viscos*ed(inp)))**4)   !  
-        gen(inp)=min(gen(inp),tmp*den(inp)*te(inp)*ed(inp))                         !
-      !...............................................................................!
-      end if 
-
-  enddo
-
-  !
-  !=====================================
-  ! VOLUME SOURCE TERMS 
-  !=====================================
-  do inp=1,numCells
-
-    genp=max(gen(inp),zero)
-    genn=min(gen(inp),zero)
-
-    ! Add production term to the rhs:
-    su(inp)=genp*vol(inp)  
-
-    !======================================================================
-    !     Note there is possibility to add a source term to eliminate 
-    !     non-physical decay of turbulence variables in the freestream
-    !     for external aerodynamic problems
-    !     Reference:
-    !     Spalart, P. R. and Rumsey, C. L., "Effective Inflow Conditions for 
-    !     Turbulence Models in Aerodynamic Calculations," AIAA Journal,
-    !     Vol. 45, No. 10, 2007, pp. 2544 - 2553.
-    !======================================================================
-    ! ADD SUSTAIN TERMS (ONLY FOR SST!):
-    ! su(inp)=su(inp)+bettast*tein*edin*den(inp)*vol(inp)
-
-    ! Add destruction term to the lhs:
-
-    !.....High-Re version.....................................................
-    sp(inp)=bettast*ed(inp)*den(inp)*vol(inp)    
-
-    if(LowRe) then                                        
-    !.....Low-Re version of Wilcox and SST k-omega.............................
-        tmp = BETTAST*(4./15.0_dp+(den(inp)*te(inp)/(8*viscos*ed(inp)))**4) & !
-                    /(1.0_dp    +(den(inp)*te(inp)/(8*viscos*ed(inp)))**4)    !
-        sp(inp)=tmp*ed(inp)*den(inp)*vol(inp)                                 !           
-    !.........................................................................!
-    endif
-
-    ! If gen negative move to lhs
-    sp(inp)=sp(inp)-genn*vol(inp)/(te(inp)+small)
-
-
-    !=====================================
-    ! VOLUME SOURCE TERMS: buoyancy
-    !=====================================
-    if(lbuoy) then
-      
-      ! When bouy activated we need the freshest utt,vtt,wtt - turbulent heat fluxes
-      call calcheatflux 
-
-      if(boussinesq) then
-         uttbuoy=-gravx*den(inp)*utt(inp)*vol(inp)*beta
-         vttbuoy=-gravy*den(inp)*vtt(inp)*vol(inp)*beta
-         wttbuoy=-gravz*den(inp)*wtt(inp)*vol(inp)*beta
-      else
-         uttbuoy=-gravx*den(inp)*utt(inp)*vol(inp)/(t(inp)+small)
-         vttbuoy=-gravy*den(inp)*vtt(inp)*vol(inp)/(t(inp)+small)
-         wttbuoy=-gravz*den(inp)*wtt(inp)*vol(inp)/(t(inp)+small)
-      end if
-
-      utp=max(uttbuoy,zero)
-      vtp=max(vttbuoy,zero)
-      wtp=max(wttbuoy,zero)
-      utn=min(uttbuoy,zero)
-      vtn=min(vttbuoy,zero)
-      wtn=min(wttbuoy,zero)
-
-      su(inp)=su(inp)+utp+vtp+wtp
-      sp(inp)=sp(inp)-(utn+vtn+wtn)/(te(inp)+small)
-
-    end if
-
-    !
-    !=====================================
-    ! UNSTEADY TERM
-    !=====================================
-    if (ltransient) then
-
-      apotime = den(inp)*vol(inp)/timestep
-
-      if( bdf .or. cn ) then
-
-        su(inp) = su(inp) + apotime*teo(inp)
-        sp(inp) = sp(inp) + apotime
-
-      elseif( bdf2 ) then
-
-        su(inp) = su(inp) + apotime*( 2*teo(inp) - 0.5_dp*teoo(inp) )
-        sp(inp) = sp(inp) + 1.5_dp*apotime
-
-      endif
-
-    endif
-
-  ! End of TKE volume source terms
-  enddo
-
-!****************************************
-  elseif(ifi.eq.2) then
-!****************************************
-
-  ! Omega volume source terms
-
-  do inp=1,numCells
-
-    ! Wall distance
     wldist = walldistance(inp)
 
-    ! Gradient of turbulence kinetic energy
-    dtedx=dTEdxi(1,inp)
-    dtedy=dTEdxi(2,inp)
-    dtedz=dTEdxi(3,inp)
+    ! Cross-diffusion limited from below, CD_kw+ = max( 2 rho sigma_w2 (1/w) grad(k).grad(w), 1e-10 ) (Menter 1994/2003).
+    domegapl = max( 2*den(inp)*sstc%sigmom2/(ed(inp)+small) * sum(dTEdxi(:,inp)*dEDdxi(:,inp)), 1.0e-10_dp )
 
-    ! Gradient of turbulence kinetic energy specific dissipation rate 
-    deddx=dEDdxi(1,inp)
-    deddy=dEDdxi(2,inp)
-    deddz=dEDdxi(3,inp)
+    ksi = min( max( sqrt(te(inp))/(BETTAST*wldist*ed(inp)+small),                 &
+                    500.0_dp*viscos/den(inp)/(wldist**2*ed(inp)+small) ),         &
+               4.0_dp*den(inp)*sstc%sigmom2*te(inp)/(domegapl*wldist**2) )
 
-    ! Find $d_{\omega}^{+}$ d_omega+
-    domegapl=max(2*SIGMOM2*den(inp)/(ed(inp)) * (dtedx*deddx+dtedy*deddy+dtedz*deddz),1e-20)
-
-    ! Find ksi
-    ksi=min(  max(                                                   &
-                  sqrt(te(inp))/(BETTAST*wldist*ed(inp)+small),      &
-                  500.0_dp*viscos/den(inp)/(wldist**2*ed(inp)+small) &
-                 ),                                                  &
-              4.0_dp*den(inp)*te(inp)*SIGMOM2/(domegapl*wldist**2)   &
-            )
-
-    ! Find the SST model blending function f_sst:
     fsst(inp) = tanh(ksi**4)
 
   enddo
 
-  !
-  !=====================================
-  ! VOLUME SOURCE TERMS 
-  !=====================================
+end subroutine
+
+
+subroutine sst_production
+!
+! Production of k, G = mu_t S^2 (S = sqrt(2 Sij Sij) is 'magStrain'), limited to 10 beta* rho k omega.
+!
+  implicit none
+  integer :: inp
+  real(dp) :: tmp
+
   do inp=1,numCells
 
-    genp=max(gen(inp),zero)
-    genn=min(gen(inp),zero)
+    gen(inp) = abs(vis(inp)-viscos)*magStrain(inp)*magStrain(inp)
+
+    ! Production limiter: 10*beta* = 0.9 (high-Re version)
+    gen(inp) = min( gen(inp), 0.9_dp*den(inp)*te(inp)*ed(inp) )
+
+    if ( LowRe ) then
+      ! Low-Re version of Wilcox and SST k-omega
+      tmp = 10*bettast*(4.0_dp/15.0_dp+(den(inp)*te(inp)/(8.0_dp*viscos*ed(inp)))**4) &
+                      /(1.0_dp        +(den(inp)*te(inp)/(8.0_dp*viscos*ed(inp)))**4)
+      gen(inp) = min( gen(inp), tmp*den(inp)*te(inp)*ed(inp) )
+    endif
+
+  enddo
+
+end subroutine
 
 
-    ! Production of dissipation
-    vist = (vis(inp)-viscos)/densit
+subroutine sst_solve( kdest, qomega )
+!
+! Assemble and solve the k and omega equations of the SST family. The production 'gen' has to be evaluated (sst_production
+! or the model's own) and F1 updated (sst_blending). 'kdest' is the optional destruction of k, 'qomega' an optional extra
+! source of omega (volumetric, explicit).
+!
+  implicit none
+  procedure(sst_kdest_interface), optional :: kdest
+  real(dp), dimension(numCells), intent(in), optional :: qomega   ! Additional explicit source of omega per unit volume (SAS)
+
+  integer :: inp
+  real(dp) :: genp, genn, tmp, vist, alphasst, bettasst, alphast, domega, domegan, dkdw, xx
+
+  if ( .not. allocated(suv) ) then
+    allocate( suv(numCells), spv(numCells), dif(numTotal), fixval(numCells), fixed(numCells) )
+  endif
+
+  ! The freshest turbulent heat fluxes utt,vtt,wtt are needed for buoyancy - evaluate once, not inside the cell loop.
+  if ( lbuoy ) call calcheatflux
+
+  !
+  ! Wall-function production in wall-adjacent cells in the log layer; in the viscous sublayer k keeps its own production.
+  !
+  call wall_apply_production( gen, WCRIT_YPLUS, cmu25 )
+
+  !
+  ! Turbulence kinetic energy
+  !
+  do inp=1,numCells
+
+    genp = max(gen(inp),zero)
+    genn = min(gen(inp),zero)
+
+    suv(inp) = genp*vol(inp)
+
+    ! Destruction, implicit
+    if ( present(kdest) ) then
+      spv(inp) = kdest(inp)*vol(inp)
+    elseif ( LowRe ) then
+      xx = (den(inp)*te(inp)/(8.0_dp*viscos*ed(inp)))**4
+      tmp = BETTAST*(4.0_dp/15.0_dp+xx)/(1.0_dp+xx)
+      spv(inp) = tmp*ed(inp)*den(inp)*vol(inp)
+    else
+      spv(inp) = bettast*ed(inp)*den(inp)*vol(inp)
+    endif
+
+    ! Negative production is moved to the lhs
+    spv(inp) = spv(inp) - genn*vol(inp)/(te(inp)+small)
+
+    if ( lbuoy ) call buoyancy_add( inp, den(inp)*vol(inp), te(inp), suv(inp), spv(inp) )
+
+  enddo
+
+  call sst_diffusivity( sstc%sigmk1, sstc%sigmk2 )
+
+  call transport_scalar( te, dTEdxi, teo, teoo, 1, 'k', suv, spv, dif )
+  resor(5) = TurbModel%Scalar(1)%resor
+
+  !
+  ! Specific dissipation rate
+  !
+  do inp=1,numCells
+
+    genp = max(gen(inp),zero)
+    genn = min(gen(inp),zero)
+
+    vist = (vis(inp)-viscos)/den(inp)
 
     ! Production coefficient alpha_sst
-    !.....High-Re version...............................................
-      alphasst=fsst(inp)*alpha1+(1.0_dp-fsst(inp))*alpha2               !<
-
-      If(LowRe) then
-     ! Low-Re version of SST k-omega......................................
-      alphast=(0.024_dp+(densit*te(inp))/(6.0_dp*viscos*ed(inp)))  &    !             
-            /(1.0_dp+(densit*te(inp))/(6.0_dp*viscos*ed(inp)))          !
-      tmp=alpha1/alphast*                                   &           !                                     
-             (1./9.0_dp+ (densit*te(inp))/(2.95_dp*viscos*ed(inp))) &   !
-            /(1.0_dp  + (densit*te(inp))/(2.95_dp*viscos*ed(inp)))      !
-      alphasst=fsst(inp)*tmp + (1.0_dp-fsst(inp))*alpha2                !<
-      !.................................................................!
-      endif
-
-    su(inp)=alphasst*genp*vol(inp)/(vist+small)
-
-    ! FIND D_omega CROSS DIFFUSION MODIFICATION: 
-
-      ! Gradient of turbulence kinetic energy
-      dtedx=dTEdxi(1,inp)
-      dtedy=dTEdxi(2,inp)
-      dtedz=dTEdxi(3,inp)
-
-      ! Gradient of turbulence kinetic energy specific dissipation rate 
-      deddx=dEDdxi(1,inp)
-      deddy=dEDdxi(2,inp)
-      deddz=dEDdxi(3,inp)
-
-      domega = 2*(1.0_dp-fsst(inp))*den(inp)*SIGMOM2/(ed(inp)+small)*(dtedx*deddx+dtedy*deddy+dtedz*deddz)
-      domega = max(domega,0.0_dp)
-
-    su(inp)=su(inp)+domega*vol(inp)
-
-
-
-    ! Destruction of dissipation. 
-
-    ! Destruction coefficient beta_sst
-     bettasst=fsst(inp)*betai1+(1.0_dp-fsst(inp))*betai2
-
-    ! ADD SUSTAIN TERMS
-    ! su(inp)=su(inp)+bettasst*edin*edin*den(inp)*vol(inp)
-
-
-    ! Add destruction term (-beta*rho*w**2) to the lhs :   
-    sp(inp)=bettasst*den(inp)*ed(inp)*vol(inp) 
-    !..or using the destruction term that incorporates Simplified Curvature Correction:
-    ! Multiply destruction by F4 Simplified Curvature Correction term b Hellsten
-    ! to obtain SST-2003RC-Hellsten model
-    ! W_S = Vorticity(inp)/magStrain(inp)
-    ! Ri = W_S*(W_S-one)
-    ! F4 = one/(one + 1.4_dp*Ri)    
-    ! sp(inp)=F4*bettasst*den(inp)*ed(inp)*vol(inp)
-
-    ! Negative value of production moved to lhs.
-    sp(inp)=sp(inp)-alphasst*genn*vol(inp)/(vist*ed(inp)+small) 
-
-    !
-    !=====================================
-    ! VOLUME SOURCE TERMS: Buoyancy
-    !=====================================
-    if(lbuoy) then
-      const=c3*den(inp)*ed(inp)*vol(inp)/(te(inp)+small)
-
-      if(boussinesq) then
-         uttbuoy=-gravx*utt(inp)*const*beta
-         vttbuoy=-gravy*vtt(inp)*const*beta
-         wttbuoy=-gravz*wtt(inp)*const*beta
-      else
-         uttbuoy=-gravx*utt(inp)*const/(t(inp)+small)
-         vttbuoy=-gravy*vtt(inp)*const/(t(inp)+small)
-         wttbuoy=-gravz*wtt(inp)*const/(t(inp)+small)
-      end if
-
-      utp=max(uttbuoy,zero)
-      vtp=max(vttbuoy,zero)
-      wtp=max(wttbuoy,zero)
-      utn=min(uttbuoy,zero)
-      vtn=min(vttbuoy,zero)
-      wtn=min(wttbuoy,zero)
-
-      su(inp)=su(inp)+utp+vtp+wtp
-      sp(inp)=sp(inp)-(utn+vtn+wtn)/(ed(inp)+small)
-    end if
-
-    !
-    !=====================================
-    ! UNSTEADY TERM
-    !=====================================
-    if (ltransient) then
-
-      apotime = den(inp)*vol(inp)/timestep
-
-      if( bdf .or. cn ) then
-
-        su(inp) = su(inp) + apotime*edo(inp)
-        sp(inp) = sp(inp) + apotime
-
-      elseif( bdf2 ) then
-
-        su(inp) = su(inp) + apotime*( 2*edo(inp) - 0.5_dp*edoo(inp) )
-        sp(inp) = sp(inp) + 1.5_dp*apotime
-
-      endif
-
-    endif
-
-  ! End of Epsilon volume source terms
-  enddo
-!--------------------------------------
-  end if
-
-!
-! CALCULATE TERMS INTEGRATED OVER FACES
-!
-
-  ! Inner faces:                                             
-  do i=1,numInnerFaces                                                       
-    ijp = owner(i)
-    ijn = neighbour(i)
-
-    ! In SST model the Effective diffusivity is a field variable:
-    if(ifi.eq.1) then
-      prtr_ijp = fsst(ijp)*SIGMK1  + (1.0_dp-fsst(ijp))*SIGMK2
-      prtr_ijn = fsst(ijn)*SIGMK1  + (1.0_dp-fsst(ijn))*SIGMK2
+    if ( LowRe ) then
+      alphast = (0.024_dp+(den(inp)*te(inp))/(6.0_dp*viscos*ed(inp))) / (1.0_dp+(den(inp)*te(inp))/(6.0_dp*viscos*ed(inp)))
+      tmp = sstc%alpha1/alphast*(1.0_dp/9.0_dp+(den(inp)*te(inp))/(2.95_dp*viscos*ed(inp))) &
+                               /(1.0_dp       +(den(inp)*te(inp))/(2.95_dp*viscos*ed(inp)))
+      alphasst = fsst(inp)*tmp + (1.0_dp-fsst(inp))*sstc%alpha2
     else
-      prtr_ijp = fsst(ijp)*SIGMOM1 + (1.0_dp-fsst(ijp))*SIGMOM2
-      prtr_ijn = fsst(ijn)*SIGMOM1 + (1.0_dp-fsst(ijn))*SIGMOM2
+      alphasst = fsst(inp)*sstc%alpha1 + (1.0_dp-fsst(inp))*sstc%alpha2
     endif
 
-    prtr = prtr_ijp!*(1.0_dp-facint(i))+prtr_ijn*facint(i)
+    suv(inp) = alphasst*genp*vol(inp)/(vist+small)
 
-    ! Diffusion coefficient
-    viste = ( vis(ijp) + (vis(ijn)-vis(ijp))*facint(i) )-viscos
-    dcoef = viscos+viste*prtr
+    ! Cross-diffusion. SST keeps its sign (Menter 1994/2003, NASA TMR): the positive part is an explicit source,
+    ! the negative part (a sink ~ omega) is implicit. (It used to be clipped at zero.)
+    ! The Wallin-Johansson EARSM has its own form and clips it.
+    dkdw = sum(dTEdxi(:,inp)*dEDdxi(:,inp))
 
-    call facefluxsc(  i, ijp, ijn, &
-                      xf(i), yf(i), zf(i), &
-                      arx(i), ary(i), arz(i), &
-                      flmass(i), facint(i), gam, &
-                      TurbModel%Scalar(ifi)%cScheme, &
-                      fi, dfidxi, dcoef, cap, can, suadd )                      
+    if ( sstc%wj_crossdiff ) then
+      domega  = max( (0.4_dp+0.6_dp*fsst(inp))*den(inp)/(ed(inp)+small)*dkdw, 0.0_dp )
+      domegan = 0.0_dp
+    else
+      domega  = 2*(1.0_dp-fsst(inp))*den(inp)*sstc%sigmom2/(ed(inp)+small)*dkdw
+      domegan = min(domega,0.0_dp)
+      domega  = max(domega,0.0_dp)
+    endif
 
-    ! > Off-diagonal elements:
+    suv(inp) = suv(inp) + domega*vol(inp)
+    if ( present(qomega) ) suv(inp) = suv(inp) + qomega(inp)*vol(inp)
 
-    ! (icell,jcell) matrix element:
-    k = icell_jcell_csr_index(i)
-    a(k) = can
+    ! Destruction coefficient beta_sst, destruction -beta rho omega^2 is implicit
+    bettasst = fsst(inp)*sstc%betai1 + (1.0_dp-fsst(inp))*sstc%betai2
 
-    ! (jcell,icell) matrix element:
-    k = jcell_icell_csr_index(i)
-    a(k) = cap
+    spv(inp) = bettasst*den(inp)*ed(inp)*vol(inp) - domegan*vol(inp)/(ed(inp)+small)
 
-    ! > Elements on main diagonal:
+    ! Negative value of production moved to lhs
+    spv(inp) = spv(inp) - alphasst*genn*vol(inp)/(vist*ed(inp)+small)
 
-    ! ! (icell,icell) main diagonal element
-    k = diag(ijp)
-    a(k) = a(k) - can
-
-    ! ! (jcell,jcell) main diagonal element
-    k = diag(ijn)
-    a(k) = a(k) - cap
-
-    ! > Sources:
-
-    su(ijp) = su(ijp) + suadd
-    su(ijn) = su(ijn) - suadd 
+    if ( lbuoy ) call buoyancy_add( inp, c3*den(inp)*ed(inp)*vol(inp)/(te(inp)+small), ed(inp), suv(inp), spv(inp) )
 
   enddo
 
-  !
-  ! Boundary conditions
-  !
+  fixed = .false.
+  fixval = 0.0_dp
+  call wall_omega( fixed, fixval, cmu25, sstc%betai1 )
 
-  iWall = 0
-  iPer = 0
-  l = numInnerFaces
+  call sst_diffusivity( sstc%sigmom1, sstc%sigmom2 )
+
+  call transport_scalar( ed, dEDdxi, edo, edoo, 2, 'omega', suv, spv, dif, fixed=fixed, fixval=fixval )
+  resor(6) = TurbModel%Scalar(2)%resor
+
+end subroutine
+
+
+subroutine sst_diffusivity( sig1, sig2 )
+!
+! Diffusivity of k or omega, mu + mu_t sigma(F1), sigma = F1 sig1 + (1-F1) sig2 at cells; at boundary faces the sigma of the
+! owner cell (F1 is not defined there).
+!
+  implicit none
+  real(dp), intent(in) :: sig1, sig2
+  integer :: inp, ib, i, iface, ijp, ijb
+  real(dp) :: sig
+
+  do inp=1,numCells
+    sig = fsst(inp)*sig1 + (1.0_dp-fsst(inp))*sig2
+    dif(inp) = viscos + (vis(inp)-viscos)*sig
+  enddo
 
   do ib=1,numBoundaries
-
-    if ( bctype(ib) == 'inlet' .or. &
-         bctype(ib) == 'outlet' .or. &
-         bctype(ib) == 'pressure' ) then
-
-      do i=1,nfaces(ib)
-
-        iface = startFace(ib) + i
-        ijp = owner(iface)
-        ijb = iBndValueStart(ib) + i
-
-        ! In SST model the Effective diffusivity is a field variable:
-        if(ifi.eq.1) then
-          prtr=fsst(ijp)*SIGMK1  + (1.0_dp-fsst(ijp))*SIGMK2
-        else
-          prtr=fsst(ijp)*SIGMOM1 + (1.0_dp-fsst(ijp))*SIGMOM2
-        endif
-
-        ! Diffusion coefficient
-        viste = vis(ijb)-viscos
-        dcoef = viscos + viste*prtr 
-
-        call facefluxsc( ijp, &
-                         xf(iface), yf(iface), zf(iface), &
-                         arx(iface), ary(iface), arz(iface), &
-                         flmass(iface), &
-                         dfidxi, dcoef, cap, can, suadd )
-
-        Sp(ijp) = Sp(ijp)-can
-
-        Su(ijp) = Su(ijp) - can*fi(ijb) + suadd
-
-      end do
-
-
-    elseif (  bctype(ib) == 'periodic' ) then
-
-      iPer = iPer + 1 ! count periodic boundary pairs
-
-      ! Faces trough periodic boundaries
-      do i=1,nfaces(ib)
-
-        if = startFace(ib) + i
-        ijp = owner(if)
-
-        iftwin = startFaceTwin(iPer) + i ! Where does the face data for twin start, looking at periodic boundary pair with index iPer.
-        ijn = owner(iftwin)              ! Owner cell of the twin periodic face
-
-
-
-        ! In SST model the Effective diffusivity is a field variable:
-        if(ifi.eq.1) then
-          prtr_ijp = fsst(ijp)*SIGMK1  + (1.0_dp-fsst(ijp))*SIGMK2
-          prtr_ijn = fsst(ijn)*SIGMK1  + (1.0_dp-fsst(ijn))*SIGMK2
-        else
-          prtr_ijp = fsst(ijp)*SIGMOM1 + (1.0_dp-fsst(ijp))*SIGMOM2
-          prtr_ijn = fsst(ijn)*SIGMOM1 + (1.0_dp-fsst(ijn))*SIGMOM2
-        endif
-
-        prtr = half*(prtr_ijp+prtr_ijn )
-
-        ! Diffusion coefficient
-        viste = half*(vis(ijp)+vis(ijn))-viscos
-        dcoef = viscos+viste*prtr
-
-        ! face flux scalar but for periodic boundaries - it will be recognized by arguments
-        call facefluxsc(  i, ijp, ijn, &
-                          xf(if), yf(if), zf(if), &
-                          arx(if), ary(if), arz(if), &
-                          flmass(if), gam, &
-                          fi, dFidxi, dcoef, cap, can, suadd )
-
-
-        ! > Off-diagonal elements:
-
-        ! l is in interval [numInnerFaces+1, numInnerFaces+numPeriodic]
-        l = l + 1
-
-        ! (icell,jcell) matrix element:
-        k = icell_jcell_csr_index(l)
-        a(k) = can
-
-        ! (jcell,icell) matrix element:
-        k = jcell_icell_csr_index(l)
-        a(k) = cap
-
-        ! > Elements on main diagonal:
-
-        ! ! (icell,icell) main diagonal element
-        k = diag(ijp)
-        a(k) = a(k) - can
-
-        ! ! (jcell,jcell) main diagonal element
-        k = diag(ijn)
-        a(k) = a(k) - cap
-
-        ! > Sources:
-
-        su(ijp) = su(ijp) + suadd
-        su(ijn) = su(ijn) - suadd 
-
-
-      end do 
-
-
-    elseif ( bctype(ib) == 'wall') then
-
-      do i=1,nfaces(ib)
-
-        iface = startFace(ib) + i
-        ijp = owner(iface)
-        ijb = iBndValueStart(ib) + i
-        iWall = iWall + 1
-
-        if (ifi .eq. 1) then
-
-        !
-        ! > Wall boundary conditions for turbulence kinetic energy eq.
-        !
-
-          su(ijp) = su(ijp)-gen(ijp)*vol(ijp) ! take out standard production from the wall ajdecent cell.
-
-          ! viss=viscos
-          ! if(ypl(i).gt.ctrans) viss=visw(iwall)
-          viss = max(viscos,visw(iWall))
-
-          ! Face area 
-          are = sqrt(arx(iface)**2+ary(iface)**2+arz(iface)**2)
-
-          ! Face normals
-          nxf = arx(iface)/are
-          nyf = ary(iface)/are
-          nzf = arz(iface)/are
-
-          ! Magnitude of a cell center velocity projected on boundary face normal
-          Vnp = U(ijp)*nxf+V(ijp)*nyf+W(ijp)*nzf
-
-          ! Tangential velocity components 
-          xtp = U(ijp)-Vnp*nxf
-          ytp = V(ijp)-Vnp*nyf
-          ztp = W(ijp)-Vnp*nzf
-
-          ! Its magnitude
-          Vtp = sqrt(xtp*xtp+ytp*ytp+ztp*ztp)
-
-          ! Tangent direction - unit vector
-          xtp = xtp/vtp
-          ytp = ytp/vtp
-          ztp = ztp/vtp
-
-          ! projektovanje razlike brzina na pravac tangencijalne brzine u cell centru ijp
-          Ut2 = abs( (U(ijb)-U(ijp))*xtp + (V(ijb)-V(ijp))*ytp + (W(ijb)-W(ijp))*ztp )
-
-          Tau(iWall) = viss*Ut2/dnw(iwall)
-
-          gen(ijp)=abs(tau(iWall))*cmu25*sqrt(te(ijp))/(dnw(iwall)*cappa)
-
-          su(ijp)=su(ijp)+gen(ijp)*vol(ijp)
-
-        else
-
-          ! Wall boundaries approximated with wall functions
-          ! for correct values of dissipation all coefficients have
-          ! to be zero, su equal the dissipation, and ap = 1
-
-          ! Automatic wall treatment - quadratic blend of log-layer and vis sublayer value:
-          wlog=sqrt(te(ijp))/(cmu25*cappa*dnw(iWall))
-
-          wvis=6.0_dp*(viscos/den(ijp))/(betai1*dnw(iWall)**2) 
-
-          ed(ijp) = sqrt(wvis**2+wlog**2)
-          su(ijp)=ed(ijp)
-
-          a( ia(ijp):ia(ijp+1)-1 ) = 0.0_dp
-          sp(ijp) = 1.0_dp
-
-        endif
-
-      enddo
-
-
-    endif
-
-
+    do i=1,nfaces(ib)
+      iface = startFace(ib) + i
+      ijp = owner(iface)
+      ijb = iBndValueStart(ib) + i
+      sig = fsst(ijp)*sig1 + (1.0_dp-fsst(ijp))*sig2
+      dif(ijb) = viscos + (vis(ijb)-viscos)*sig
+    enddo
   enddo
 
-  ! Modify coefficients for Crank-Nicolson
-  if (cn) then
-
-      a = 0.5_dp*a ! Doesn't affect the main diagonal because it's still zero.
-
-      if(ifi.eq.1) then
-
-        do i = 1,numInnerFaces
-            ijp = owner(i)
-            ijn = neighbour(i)
-
-            k = icell_jcell_csr_index(i)
-            su(ijp) = su(ijp) - a(k)*teo(ijn)
-
-            k = jcell_icell_csr_index(i)
-            su(ijn) = su(ijn) - a(k)*teo(ijp)
-        enddo
-        do ijp=1,numCells
-            apotime=den(ijp)*vol(ijp)/timestep
-            off_diagonal_terms = sum( a( ia(ijp) : ia(ijp+1)-1 ) ) - a(diag(ijp))
-            su(ijp) = su(ijp) + (apotime + off_diagonal_terms)*teo(ijp)
-            sp(ijp) = sp(ijp)+apotime
-        enddo
-
-      else 
-
-        do i = 1,numInnerFaces
-            ijp = owner(i)
-            ijn = neighbour(i)
-
-            k = icell_jcell_csr_index(i)
-            su(ijp) = su(ijp) - a(k)*edo(ijn)
-
-            k = jcell_icell_csr_index(i)
-            su(ijn) = su(ijn) - a(k)*edo(ijp)
-        enddo
-        do ijp=1,numCells
-            apotime=den(ijp)*vol(ijp)/timestep
-            off_diagonal_terms = sum( a( ia(ijp) : ia(ijp+1)-1 ) ) - a(diag(ijp))
-            su(ijp) = su(ijp) + (apotime + off_diagonal_terms)*edo(ijp)
-            sp(ijp) = sp(ijp)+apotime
-        enddo
-
-      endif
-
-  endif
-
-  ! Underrelaxation factors
-  urfrs=1.0_dp/urf
-  urfms=1.0_dp-urf
-
-  ! Main diagonal term assembly:
-  do inp = 1,numCells
-
-        ! Main diagonal term assembly:
-        a(diag(inp)) = sp(inp) 
-        do k = ia(inp),ia(inp+1)-1
-          if (k.eq.diag(inp)) cycle
-          a(diag(inp)) = a(diag(inp)) -  a(k)
-        enddo
-
-        ! Underelaxation:
-        a(diag(inp)) = a(diag(inp))*urfrs
-        su(inp) = su(inp) + urfms*a(diag(inp))*fi(inp)
-                    
-  enddo
+end subroutine
 
 
-  ! Solve linear system:
-  if (ifi.eq.1) then
-    call csrsolve(lSolver, te, su, resor(5), maxiter, tolAbs, tolRel, 'k' )
-  else
-    call csrsolve(lSolver, ed, su, resor(6), maxiter, tolAbs, tolRel, 'Omega' )
-  endif
-
-  ! Update field values at boundaries
-  call updateBoundary( fi )
-
-
-! Report range of scalar values and clip if negative
-  fimin = minval(fi)
-  fimax = maxval(fi)
-
-  if ( ifi == 1 ) then 
-    write(*,'(2x,es11.4,a,es11.4)') fimin,' <= k <= ',fimax
-  else
-    write(*,'(2x,es11.4,a,es11.4)') fimin,' <= Omega <= ',fimax
-  endif
-
-! These field values cannot be negative
-  if(fimin.lt.0.0_dp) fi = max(fi,small)
-
-end subroutine calcsc
-
-
-!***********************************************************************
+subroutine sst_max_edge_length( hmax )
 !
+! Maximum edge length estimate of the cells, twice the largest distance between a cell centre and the centre of its faces.
+! The LES length scale of DDES and IDDES.
+!
+  implicit none
+  real(dp), dimension(numCells), intent(out) :: hmax
+  integer :: i, ijp, ijn, iface
+  real(dp) :: dpf
+
+  hmax = 0.0_dp
+
+  do iface=1,numInnerFaces
+    ijp = owner(iface)
+    ijn = neighbour(iface)
+
+    dpf = sqrt( (xf(iface)-xc(ijp))**2 + (yf(iface)-yc(ijp))**2 + (zf(iface)-zc(ijp))**2 )
+    hmax(ijp) = max( hmax(ijp), dpf )
+
+    dpf = sqrt( (xf(iface)-xc(ijn))**2 + (yf(iface)-yc(ijn))**2 + (zf(iface)-zc(ijn))**2 )
+    hmax(ijn) = max( hmax(ijn), dpf )
+  enddo
+
+  do i=1,numBoundaryFaces
+    iface = numInnerFaces + i
+    ijp = owner(iface)
+
+    dpf = sqrt( (xf(iface)-xc(ijp))**2 + (yf(iface)-yc(ijp))**2 + (zf(iface)-zc(ijp))**2 )
+    hmax(ijp) = max( hmax(ijp), dpf )
+  enddo
+
+  hmax = 2*hmax
+
+end subroutine
+
+
 subroutine modify_mu_eff
 !
-!***********************************************************************
+! Update turbulent and effective viscosity: cell values with the F2 limiter, boundary values, and the wall-face viscosity of
+! the automatic wall treatment.
 !
-! Update turbulent and effective viscosity.
-!
-!***********************************************************************
-
   implicit none
-
-  integer :: i,inp
-  integer :: ib,iface,ijp,ijb,iwall
-  real(dp) :: urf, visold
-  real(dp) :: nxf,nyf,nzf,are
-  real(dp) :: Vnp,Vtp,xtp,ytp,ztp
-  real(dp) :: Utau,viscw
-  real(dp) :: wldist,etha,f2_sst,alphast
-  real(dp) :: Utauvis,Utaulog,Upl
-  ! real(dp) :: fimax,fimin
+  integer :: inp
+  real(dp) :: urf, wldist, etha, f2_sst, alphast, vist
 
   urf = TurbModel%urfVis
 
-  ! Loop trough cells 
   do inp=1,numCells
 
-    ! Store old value
-    visold=vis(inp)
-
-    ! Update effective viscosity:
-
-    ! Wall distance
     wldist = walldistance(inp)
 
-    ! find etha:
-    etha=max( 2*sqrt(te(inp))/(bettast*wldist*ed(inp)), &
-             (500*viscos/den(inp))/(wldist**2*ed(inp))   ) 
-
-    ! find f2: 
+    etha = max( 2*sqrt(te(inp))/(bettast*wldist*ed(inp)+small), (500*viscos/den(inp))/(wldist**2*ed(inp)+small) )
     f2_sst = tanh(etha*etha)
 
-    vis(inp)=viscos+den(inp)*a1*te(inp)/(max(a1*ed(inp), magStrain(inp)*f2_sst))
+    vist = den(inp)*a1*te(inp)/(max(a1*ed(inp), magStrain(inp)*f2_sst)+small)
 
-    ! Low-re version..........................................................
-    if (LowRe) then                                                          !
-    ! Let's find alpha*                                                      !                                         
-      alphast=(0.024_dp+(densit*te(inp))/(6*viscos*ed(inp)))   &             !           
-             /(1.0_dp+(densit*te(inp))/(6*viscos*ed(inp)))                   !
-      vis(inp)=viscos+den(inp)*te(inp)/(ed(inp)+small)               &       !  
-            *1.0_dp/max(1.0_dp/alphast, magStrain(inp)*f2_sst/(a1*ed(inp)))  !                                                   
-    ! End of low-re version..................................................!
-    end if
+    if ( LowRe ) then
+      ! Low-Re version: alpha* damping of the eddy viscosity
+      alphast = (0.024_dp+(den(inp)*te(inp))/(6*viscos*ed(inp))) / (1.0_dp+(den(inp)*te(inp))/(6*viscos*ed(inp)))
+      vist = den(inp)*te(inp)/(ed(inp)+small) * 1.0_dp/max(1.0_dp/alphast, magStrain(inp)*f2_sst/(a1*ed(inp)))
+    endif
 
-
-    ! Underelaxation
-    vis(inp)=urf*vis(inp)+(1.0_dp-urf)*visold
+    vis(inp) = urf*(viscos+vist) + (1.0_dp-urf)*vis(inp)
 
   enddo
 
-
-  !
-  ! Boundary faces 
-  !
-
-  ! Update value at every bounary face type except 'wall', which is treated below.
+  ! Every boundary face type except 'wall', which is treated by wall_update
   call updateBoundary( vis )
 
-  ! Now 'wall' type.
-  iWall = 0
-
-  do ib=1,numBoundaries
-
-
-    if ( bctype(ib) == 'wall') then
-
-      do i=1,nfaces(ib)
-
-        iface = startFace(ib) + i
-        ijp = owner(iface)
-        ijb = iBndValueStart(ib) + i
-        iWall = iWall + 1
-
-        !
-        ! Wall boundaries - update Visw and Ypl
-        !
-
-        ! Face area 
-        are = sqrt(arx(iface)**2+ary(iface)**2+arz(iface)**2)
-
-        ! Face normals
-        nxf = arx(iface)/are
-        nyf = ary(iface)/are
-        nzf = arz(iface)/are
-
-        ! Magnitude of a cell center velocity projected on boundary face normal
-        Vnp = U(ijp)*nxf+V(ijp)*nyf+W(ijp)*nzf
-
-        ! Tangential velocity components 
-        xtp = U(ijp)-Vnp*nxf
-        ytp = V(ijp)-Vnp*nyf
-        ztp = W(ijp)-Vnp*nzf
-
-        ! Magnitude of tangential velocity component
-        Vtp = sqrt(xtp*xtp+ytp*ytp+ztp*ztp)
-
-
-        ! 1) *** Automatic wall treatment ***
- 
-        Utau = sqrt( viscos*Vtp/(densit*dnw(iWall)) + cmu25*te(ijp) ) ! This is actually u* the in original reference.
-        ! utau = sqrt( cmu25*te(ijp) )
-
-        ypl(iWall) = den(ijp)*Utau*dnw(iWall)/viscos 
-
-        Utauvis=ypl(iWall)
-        Utaulog=1.0/cappa*log(Elog*ypl(iWall)) 
-
-        Upl=sqrt(sqrt(Utauvis**4+Utaulog**4)) 
-          
-        viscw = den(ijp)*Utau*dnw(iWall)/Upl 
-
-        ! Blended version of shear stress - probati ovo(!?)
-        tau(iWall) = den(ijp) * (Vtp/Upl)**2
-
-        ! Varijanta 2, u originalnoj referenci...
-        ! tau(iWall) = den(ijp) * Vtp*Utau/Upl
-
-        !*** END: Automatic wall treatment ***
-        !
-        ! and there is this one...
-        !
-        ! 2)  *** Enhanced wall treatment - Reichardt blending ***
-
-        ! ! Below is a variant where we use Reichardt blending
-        ! ! for whole span of y+ values.
-        ! ! Some authors say that Reichardt function for u+ approximates
-        ! ! the composite u+(y+) curve, better that Kader blending function.
- 
-        ! utau = sqrt( viscos*Vtp/(densit*dnw(iWall)) + cmu25*te(ijp) ) ! It's actually u* in original reference...
-
-        ! ypl(iWall) = den(ijp)*Utau*dnw(iWall)/viscos 
-
-        ! Upl = one/cappa*log(one+cappa*ypl(iWall)) + &
-        !            7.8_dp*(1.-exp(-ypl(iWall)/11.0_dp)-(ypl(iWall)/11.0_dp)*exp(-ypl(iWall)/3.0_dp))
-          
-        ! viscw = den(ijp)*utau*dnw(iWall)/Uplblend  
-
-        ! ! Blended version of shear stress - probati ovo(!?)
-        ! ! tau(iWall) = den(ijp) * (Vtp/Upl)**2
-
-        ! ! Varijanta 2, u originalnoj referenci...
-        ! tau(iWall) = den(ijp) * Vtp*Utau/Upl
-
-        !*** END: Enhanced wall treatment - Reichardt blending ***
-
-        visw(iWall) = max(viscos,viscw)
-        vis(ijb) = visw(iWall)
-
-      enddo
-
-    endif 
-
-  enddo
-
-  ! fimin = minval(vis/viscos)
-  ! fimax = maxval(vis/viscos)
-
-  ! write(6,'(2x,es11.4,3a,es11.4)') fimin,' <= Viscosity ratio <= ',fimax
-
+  call wall_update( WALL_AUTOMATIC, cmu25 )
 
 end subroutine modify_mu_eff
 
@@ -963,29 +400,21 @@ subroutine modify_viscosity_inlet_k_omega_sst()
 !
 ! Update turbulent and effective viscosity at inlet.
 !
-
   implicit none
+  integer :: i, ib, ijb
 
-  integer :: i,ib,ijb
-
-  !
-  ! Boundary faces 
-  !
   do ib=1,numBoundaries
 
     if ( bctype(ib) == 'inlet' ) then
 
       do i=1,nfaces(ib)
-
         ijb = iBndValueStart(ib) + i
-
-        Vis(ijb) = viscos+den(ijb)*te(ijb)/(ed(ijb)+small)
-
+        vis(ijb) = viscos + den(ijb)*te(ijb)/(ed(ijb)+small)
       end do
 
     endif
 
-  enddo 
+  enddo
 
 end subroutine
 

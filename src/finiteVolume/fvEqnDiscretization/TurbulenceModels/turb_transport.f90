@@ -42,7 +42,7 @@ module turb_transport
   private
 
   public :: transport_scalar, shift_time_levels, report_range, wall_normal_tangent, copy_owner_to_boundary
-  public :: wall_viscosity_loglaw
+  public :: buoyancy_add
 
 contains
 
@@ -103,7 +103,7 @@ subroutine transport_scalar( fi, dfidxi, fio, fioo, ifi, fname, suv, spv, dif, &
   if ( trans ) then
     do inp=1,numCells
       apotime = den(inp)*vol(inp)/timestep
-      if( bdf .or. cn ) then
+      if( bdf ) then
         su(inp) = su(inp) + apotime*fio(inp)
         sp(inp) = sp(inp) + apotime
       elseif( bdf2 ) then
@@ -203,7 +203,9 @@ subroutine transport_scalar( fi, dfidxi, fio, fioo, ifi, fname, suv, spv, dif, &
   enddo
 
   !
-  ! Crank-Nicolson: half of the spatial operator at the old time level goes to the right hand side
+  ! Crank-Nicolson: half of the spatial operator at the old time level goes to the right hand side.
+  ! The unsteady term itself (rho V/dt (phi - phi_old)) is added here, and only here: it used to be added in the unsteady
+  ! block above as well, i.e. twice, which is the same as a time step of dt/2 for the unsteady term only.
   !
   if ( cn .and. trans ) then
 
@@ -320,53 +322,34 @@ subroutine copy_owner_to_boundary( phi )
 end subroutine
 
 
-subroutine wall_viscosity_loglaw( cmu25 )
+subroutine buoyancy_add( inp, w, phi, suv, spv )
 !
-! Wall viscosity, y* and wall shear stress for models with first cell either in the viscous sublayer or the log layer
-! (hard switch at y* = ctrans):
-!    y*  = rho Cmu^1/4 sqrt(k) y / mu
-!    y* > ctrans : standard wall function, mu_w = y* mu kappa / ln(E y*),  tau_w = kappa rho Vt Cmu^1/4 sqrt(k) / ln(E y*)
-!    otherwise   : viscous sublayer, tau_w = mu |U_t - U_wall| / y, mu_w = mu
-! Sets visw, vis at wall faces, ypl, tau.
+! Buoyancy production/destruction of a turbulence quantity in cell 'inp':  -g_i (utt_i) w beta  (Boussinesq) or
+! -g_i (utt_i) w / T, with the turbulent heat fluxes utt,vtt,wtt (call 'calcheatflux' before the cell loop).
+! The positive part goes to the explicit source 'suv', the negative one is made implicit in 'spv' by dividing with the
+! transported variable 'phi'. 'w' is the weight with which the term enters the equation (rho V for k, C3 rho eps V/k for eps).
 !
   implicit none
-  real(dp), intent(in) :: cmu25
-  integer :: ib, i, iface, ijp, ijb, iWall
-  real(dp) :: nxf, nyf, nzf, vtp, xtp, ytp, ztp, ut2, utau, viscw
+  integer, intent(in) :: inp
+  real(dp), intent(in) :: w, phi
+  real(dp), intent(inout) :: suv, spv
+  real(dp) :: c, gx, gy, gz
 
-  iWall = 0
-  do ib=1,numBoundaries
+  if ( boussinesq ) then
+    c = beta
+  else
+    c = 1.0_dp/(t(inp)+small)
+  endif
 
-    if ( bctype(ib) /= 'wall' ) cycle
+  gx = -gravx*utt(inp)*w*c
+  gy = -gravy*vtt(inp)*w*c
+  gz = -gravz*wtt(inp)*w*c
 
-    do i=1,nfaces(ib)
-      iface = startFace(ib) + i
-      ijp = owner(iface)
-      ijb = iBndValueStart(ib) + i
-      iWall = iWall + 1
-
-      call wall_normal_tangent( iface, ijp, nxf, nyf, nzf, vtp, xtp, ytp, ztp )
-      ut2 = abs( (u(ijb)-u(ijp))*xtp + (v(ijb)-v(ijp))*ytp + (w(ijb)-w(ijp))*ztp )
-
-      ypl(iWall) = den(ijp)*cmu25*sqrt(te(ijp))*dnw(iWall)/viscos
-      viscw = zero
-
-      if ( ypl(iWall) > ctrans ) then
-        viscw = ypl(iWall)*viscos*cappa/log(Elog*ypl(iWall))
-        tau(iWall) = cappa*den(ijp)*vtp*cmu25*sqrt(te(ijp))/log(Elog*ypl(iWall))
-      else
-        tau(iWall) = viscos*ut2/dnw(iWall)
-        utau = sqrt( tau(iWall)/den(ijb) )
-        ypl(iWall) = den(ijb)*utau*dnw(iWall)/viscos
-      endif
-
-      visw(iWall) = max(viscos,viscw)
-      vis(ijb) = visw(iWall)
-    enddo
-
-  enddo
+  suv = suv + max(gx,zero) + max(gy,zero) + max(gz,zero)
+  spv = spv - ( min(gx,zero) + min(gy,zero) + min(gz,zero) )/(phi+small)
 
 end subroutine
+
 
 
 subroutine report_range( fi, fname )

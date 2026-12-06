@@ -34,6 +34,7 @@ module earsm_gatski_speziale
   use gradients
   use TurbModelData, only: TurbModel
   use turb_transport
+  use turb_wall, only: wall_update, WALL_LOGLAW
   use easm_closure, only: easm_cell, CEPS1, CEPS2
 
   implicit none
@@ -183,7 +184,7 @@ subroutine modify_mu_eff
   enddo
 
   call updateBoundary( vis )
-  call wall_viscosity_loglaw( cmu25 )
+  call wall_update( WALL_LOGLAW, cmu25 )
 
 end subroutine
 

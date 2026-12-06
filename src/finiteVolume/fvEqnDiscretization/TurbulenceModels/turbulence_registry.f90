@@ -24,6 +24,8 @@ use k_epsilon_rlzb
 use k_epsilon_rlzb_2lewt
 use k_epsilon_zeta_f
 use k_omega_SST
+use k_omega_earsm_wj, only: modify_viscosity_k_omega_earsm_wj, modify_viscosity_inlet_k_omega_earsm_wj, &
+                            EARSM_WJ, EARSM_M
 use transition_sst
 use easm_rumsey_gatski_komega
 use earsm_gatski_speziale
@@ -32,6 +34,7 @@ use ebrsm
 use sgs_one_equation_dynamic
 use DDES_k_omega_SST
 use IDDES_k_omega_SST
+use SAS_k_omega_SST
 use k_eqn_eddy
 use spalart_allmaras
 use wale_sgs
@@ -99,6 +102,23 @@ subroutine select_turbulence_model
       turb_update_inlet => modify_viscosity_inlet_k_omega_sst
       solveTKE = .true.;  solveOmega = .true.
 
+    case ('k_omega_earsm_wj')
+      ! Hellsten/Wallin-Johansson EARSM on k-omega (module k_omega_EARSM_WJ). It computes the excess anisotropy 'aij',
+      ! which must reach the momentum equations - hence lasm.
+      EARSM_WJ = .true.;  EARSM_M = .false.
+      turb_update       => modify_viscosity_k_omega_earsm_wj
+      turb_update_inlet => modify_viscosity_inlet_k_omega_earsm_wj
+      solveTKE = .true.;  solveOmega = .true.
+      lasm = .true.
+
+    case ('k_omega_earsm_m')
+      ! Same module, Menter et al. (2009) variant of the closure.
+      EARSM_WJ = .false.;  EARSM_M = .true.
+      turb_update       => modify_viscosity_k_omega_earsm_wj
+      turb_update_inlet => modify_viscosity_inlet_k_omega_earsm_wj
+      solveTKE = .true.;  solveOmega = .true.
+      lasm = .true.
+
     case ('transition_sst')
       turb_update       => modify_viscosity_transition_sst
       turb_update_inlet => modify_viscosity_inlet_transition_sst
@@ -141,6 +161,11 @@ subroutine select_turbulence_model
     case ('IDDES_k_omega_sst')
       turb_update       => modify_viscosity_IDDES_k_omega_sst
       turb_update_inlet => modify_viscosity_inlet_IDDES_k_omega_sst
+      solveTKE = .true.;  solveOmega = .true.
+
+    case ('SAS_k_omega_sst')
+      turb_update       => modify_viscosity_SAS_k_omega_sst
+      turb_update_inlet => modify_viscosity_inlet_SAS_k_omega_sst
       solveTKE = .true.;  solveOmega = .true.
 
     case ('Spalart_Allmaras')

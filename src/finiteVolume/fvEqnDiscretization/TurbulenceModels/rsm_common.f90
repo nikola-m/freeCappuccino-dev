@@ -49,6 +49,7 @@ module rsm_common
   use gradients
   use TurbModelData, only: TurbModel
   use turb_transport
+  use turb_wall, only: wall_update, WALL_LOGLAW
 
   implicit none
 
@@ -460,7 +461,7 @@ subroutine rsm_effective_viscosity( lowRe )
       enddo
     enddo
   else
-    call wall_viscosity_loglaw( CMU25 )
+    call wall_update( WALL_LOGLAW, CMU25 )
   endif
 
 end subroutine
