@@ -19,7 +19,9 @@ Case: `polyMesh/{points,faces,owner,neighbour,boundary,size,cells}`, `0/U`, `0/p
 | gas | `gamma` [1.4], `Rgas` [287.058], `Prandtl` [0.72] | perfect gas |
 | viscous | `viscous` [F], `viscosity_law` ['constant' \| 'sutherland'], `mu_ref` [1.716e-5], `T_ref` [273.15], `S_suth` [110.4] | NS terms |
 | SGS | `sgs_model` ['none' \| 'smagorinsky' \| 'wale' \| 'sigma' \| 'vreman'], `C_sgs` [-1 = model default], `Pr_t` [0.9] | algebraic eddy viscosity, needs `viscous` |
-| flux | `flux_scheme` ['hllc' \| 'roe' \| 'ausm+' \| 'ausm+up' \| 'rusanov'], `entropy_fix` [0.1] | Roe entropy fix, fraction of \|u_n\|+c |
+| RANS (`dbns-fmg-fas`) | `turbulence_model` ['none' \| 'sst'], `turb_production` ['vorticity' \| 'strain'], `turb_limiter` ['strain' \| 'vorticity'], `turb_a1` [0.31], `turb_Tu` [2e-3], `turb_mut_ratio` [0.1], `turb_dtau_factor` [5], `turb_second_order` [F] | k-omega SST, matrix free, advanced in the flow stages; needs `viscous`, 'steady' or 'dual', an inlet/farfield patch for the free stream; see `examples/swbliCylinder` |
+| robustness / output (`dbns-fmg-fas`) | `positivity_fix` [T], `restart_reset` [F], `write_wall` [T] | reject non-physical updates (reported); restart with t = 0; `vtk/wall_NNNNNN.dat` (p, q_w, shear, y+) |
+| flux | `flux_scheme` ['hllc' \| 'roe' \| 'ausm+' \| 'ausm+up' \| 'slau' \| 'slau2' \| 'rusanov'], `entropy_fix` [0.1], `limiter_pressure_damping` [F], `pressure_damping_power` [3] | Roe entropy fix, fraction of \|u_n\|+c |
 | | `lowmach_fix` [F] | Thornber velocity-jump scaling (low-Mach accuracy of roe/hllc) |
 | space | `reconstruction` ['linear' \| 'constant'] | MUSCL / 1st order |
 | | `gradient_scheme` ['gauss' \| 'lsq' \| 'wlsq'] | fC gradients |

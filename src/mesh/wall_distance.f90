@@ -62,6 +62,7 @@ subroutine wall_distance_poisson
   use parameters
   use geometry
   use linear_solvers
+  use sparse_matrix
   use gradients, only: grad_gauss
 
   implicit none
@@ -72,6 +73,7 @@ subroutine wall_distance_poisson
   integer :: i,ib,iface,ijp,ijb
   integer :: maxiter
   real(dp) :: resn,tolAbs,tolRel
+  real(dp) :: are,dfn
   real(dp), dimension(:), allocatable :: q ! Source for the Poisson eqn.
   real(dp), dimension(:), allocatable :: mu
   real(dp), dimension(:), allocatable :: phi
@@ -94,6 +96,30 @@ subroutine wall_distance_poisson
 
   ! Laplacian operator and BCs         
   call laplacian(mu,phi) 
+
+  ! 'laplacian' imposes the Dirichlet value phi = 0 on EVERY boundary face. The distance to the nearest wall needs it at the walls
+  ! only, everywhere else (inlet, outlet, symmetry, and the 'empty' faces of a 2D mesh!) the condition is zero gradient.
+  ! With Dirichlet zero on the empty faces of a mesh that is one cell thick in the third direction (dz) the 'wall distance'
+  ! saturated at dz/2 - e.g. 0.07 in a channel of height 1, which made the turbulence models that use it (two-layer k-epsilon,
+  ! SST blending functions, DDES, Spalart-Allmaras...) see the whole flow as near-wall. The contribution of the non-wall boundary
+  ! faces is taken out of the matrix again here.
+  do ib=1,numBoundaries
+
+    if ( bctype(ib) == 'wall' ) cycle
+
+    do i=1,nfaces(ib)
+
+      iface = startFace(ib) + i
+      ijp = owner(iface)
+
+      are = sqrt(arx(iface)**2+ary(iface)**2+arz(iface)**2)
+      dfn = ( (xf(iface)-xc(ijp))*arx(iface) + (yf(iface)-yc(ijp))*ary(iface) + (zf(iface)-zc(ijp))*arz(iface) )/are
+
+      a( diag(ijp) ) = a( diag(ijp) ) + mu(ijp)*are/dfn
+
+    enddo
+
+  enddo
 
   ! We can hardcode these values related to linear solution of the discrete Poisson equation
   maxiter = 500

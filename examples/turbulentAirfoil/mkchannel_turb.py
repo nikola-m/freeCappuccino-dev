@@ -44,6 +44,7 @@ def main():
     field(a.dir, 'k', k0, 0.01 if a.wallfunction else 1e-10)
     field(a.dir, 'omega', om, om)
     field(a.dir, 'epsilon', e0, e0)
+    field(a.dir, 'nutilda', 0.01, 0.0 if not a.wallfunction else 0.01)  # nu_t/nu = 100 (Spalart-Allmaras)
     txt = open(os.path.join(a.dir, 'input-simple.nml')).read()
     txt = re.sub(r"TurbModel = '[^']*'", "TurbModel = '%s'" % a.model, txt)
     txt = re.sub(r"viscos = [0-9.eE+-]+", "viscos = 1e-4", txt)

@@ -29,6 +29,8 @@ phase_change.f90
 concentration.f90
 TurbModelData.f90
 turb_transport.f90
+turb_wall.f90
+turb_keps.f90
 k_epsilon_std.f90
 k_epsilon_rng.f90
 k_epsilon_rlzb.f90
@@ -47,6 +49,7 @@ sgs_one_equation_dynamic.f90
 k_omega_EARSM_WJ.f90
 DDES_k_omega_SST.f90
 IDDES_k_omega_SST.f90
+SAS_k_omega_SST.f90
 spalart_allmaras.f90
 k_eqn_eddy.f90
 wale_sgs.f90

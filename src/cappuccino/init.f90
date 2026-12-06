@@ -309,6 +309,9 @@ subroutine init
     wo = w
   endif
 
+!
+! > Initialization for hemodynamics (wss calculation)
+!
   if( hemodynamics .and. wss_calc ) call hemo_init
 
 
