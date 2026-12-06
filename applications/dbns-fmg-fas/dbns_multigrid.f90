@@ -38,7 +38,7 @@ use dbns_parameters
 use dbns_physics
 use dbns_fluxes, only: inviscid_flux
 use dbns_boundary, only: boundary_ghost
-use dbns_fields, only: con, con0, con_nm1
+use dbns_fields, only: con, con0, con_nm1, mu_t, isothermal
 use dbns_dualtime, only: dual_step_setup, dual_step_finish, pseudo_time_step, fine_operator, residual_norm, &
                          precondition_state
 use dbns_lines, only: fine_lines, build_lines, line_prepare, line_stage
@@ -115,6 +115,7 @@ subroutine mg_steady_iteration(rnorm)
   implicit none
   real(dp), intent(out) :: rnorm
   lev(1)%force = 0.0_dp
+  call restrict_mut
   call fas_cycle( 1, 1, 0.0_dp, 0.0_dp, 0.0_dp, 1.0_dp, rnorm )
   if ( mg_verbose ) write(*,'(a,10es11.3)') '    residual of levels 1..: ', rn_level
 end subroutine
@@ -151,6 +152,7 @@ subroutine mg_advance_dual_step(dt, dt_max, ninner, rnorm0, rnorm)
   rnorm0 = 0.0_dp
   ninner = 0
   do k = 1, max( inner_iterations, 1 )
+    call restrict_mut
     call fas_cycle( 1, 1, a0, a1, a2, dt, rnorm )
     if ( mg_verbose ) write(*,'(a,i4,a,10es11.3)') '    cycle ', k, '  residual of levels 1..: ', rn_level
     ninner = k
@@ -296,6 +298,25 @@ subroutine level_operator(l, a0, a1, a2, dt)
   else
     call coarse_operator( l, a0, a1, a2, dt, .true. )
   endif
+end subroutine
+
+
+subroutine restrict_mut
+! Eddy viscosity of the coarse levels (frozen during a cycle).
+  implicit none
+  integer :: l, i, ic
+  if ( .not. has_mut ) return
+  lev(1)%mut = mu_t(1:numCells)
+  do l = 1, nlev-1
+    lev(l+1)%mut = 0.0_dp
+    do i = 1, lev(l)%nc
+      ic = lev(l)%parent(i)
+      lev(l+1)%mut(ic) = lev(l+1)%mut(ic) + lev(l)%vol(i)*lev(l)%mut(i)
+    enddo
+    do ic = 1, lev(l+1)%nc
+      lev(l+1)%mut(ic) = lev(l+1)%mut(ic)/lev(l+1)%vol(ic)
+    enddo
+  enddo
 end subroutine
 
 
@@ -484,7 +505,7 @@ subroutine coarse_smooth(l, a0, a1, a2, dt, rnorm)
         L_%dtau = dmin
       endif
       rnorm = residual_norm( L_%nc, L_%con, L_%g )
-      if ( uselines ) call line_prepare( L_%lines, L_%nc, L_%con, L_%vol, a0, dt, mg_line_cfl, L_%dtau )
+      if ( uselines ) call line_prepare( L_%lines, L_%nc, L_%con, L_%vol, a0, dt, mg_line_cfl, L_%dtau, L_%mut )
     endif
 
     do i = 1, L_%nc
@@ -523,7 +544,7 @@ subroutine coarse_residual(L, w, r)
 
   real(dp), allocatable, save :: q(:,:), tc(:)
   integer :: f, a, b, k, ib
-  real(dp) :: flux(nvar), fvis(nvar), qg(nvar), qf(nvar), smax, smax_pc, are, n(3), d, nu, Tg
+  real(dp) :: flux(nvar), fvis(nvar), qg(nvar), qf(nvar), smax, smax_pc, are, n(3), d, nu, Tg, mutb
 
   if ( allocated(q) ) then
     if ( size(q,2) < L%nc ) deallocate( q, tc )
@@ -546,7 +567,7 @@ subroutine coarse_residual(L, w, r)
     call inviscid_flux( q(:,a), q(:,b), L%sf(1,f), L%sf(2,f), L%sf(3,f), flux, smax, smax_pc )
     if ( viscous ) then
       d = L%dpn(f)
-      call thin_layer( q(:,a), tc(a), q(:,b), tc(b), are, d, fvis, nu )
+      call thin_layer( q(:,a), tc(a), q(:,b), tc(b), are, d, 0.5_dp*(L%mut(a)+L%mut(b)), fvis, nu )
       flux = flux - fvis
       smax = smax + 2.0_dp*nu/d
       smax_pc = smax_pc + 2.0_dp*nu/d
@@ -574,7 +595,12 @@ subroutine coarse_residual(L, w, r)
       ! face state 0.5 (interior + ghost) at the normal distance bdn
       qf = 0.5_dp*( q(:,a) + qg )
       Tg = temperature( qg(1), qg(5) )
-      call thin_layer( q(:,a), tc(a), qf, 0.5_dp*(tc(a)+Tg), are, L%bdn(k), fvis, nu )
+      mutb = L%mut(a)
+      if ( bctype(ib) == 'wall' ) then
+        mutb = 0.0_dp
+        if ( isothermal(ib) ) Tg = 2.0_dp*L%bT(k) - tc(a)   ! face temperature = wall temperature
+      endif
+      call thin_layer( q(:,a), tc(a), qf, 0.5_dp*(tc(a)+Tg), are, L%bdn(k), mutb, fvis, nu )
       flux = flux - fvis
       smax = smax + nu/L%bdn(k)
       smax_pc = smax_pc + nu/L%bdn(k)
@@ -587,18 +613,20 @@ subroutine coarse_residual(L, w, r)
 end subroutine
 
 
-subroutine thin_layer(qa, ta, qb, tb, are, d, fvis, nu)
+subroutine thin_layer(qa, ta, qb, tb, are, d, mut, fvis, nu)
 !
 ! Thin-layer viscous flux between the states a and b at distance d through a face of area are:
 ! [0, mu dU/d, mu d(|U|^2/2)/d + k dT/d] * are;  nu = effective kinematic viscosity for the time step.
 !
   implicit none
-  real(dp), intent(in) :: qa(nvar), ta, qb(nvar), tb, are, d
+  real(dp), intent(in) :: qa(nvar), ta, qb(nvar), tb, are, d, mut
   real(dp), intent(out) :: fvis(nvar), nu
   real(dp) :: mu, kc, c
 
   mu = dynamic_viscosity( 0.5_dp*(ta+tb) )
   kc = thermal_conductivity( mu )
+  mu = mu + mut
+  kc = kc + mut*cp_gas/Pr_t
   c = are/d
   fvis(1) = 0.0_dp
   fvis(2:4) = mu*c*( qb(2:4) - qa(2:4) )

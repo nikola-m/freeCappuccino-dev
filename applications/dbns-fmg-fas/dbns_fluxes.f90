@@ -19,6 +19,8 @@ module dbns_fluxes
 !                 alpha = 3/16, beta = 1/8, interface speed of sound from the critical speed of sound.
 !     'ausm+up' - AUSM+-up for all speeds, M.-S. Liou, J. Comput. Phys. 214 (2006) 137-170,
 !                 Kp = 0.25, Ku = 0.75, sigma = 1, cut-off Mach number = mach_floor.
+!     'slau'    - SLAU, Shima & Kitamura, AIAA J. 49 (2011) 1693.
+!     'slau2'   - SLAU2, Kitamura & Shima, J. Comput. Phys. 245 (2013) 62.
 !     'rusanov' - local Lax-Friedrichs.
 !
 !   lowmach_fix = T scales the jump of the velocity vector between the face states by
@@ -35,7 +37,7 @@ implicit none
 
 private
 
-public :: inviscid_flux, physical_flux, roe_flux, hllc_flux, ausm_plus_flux, ausm_plus_up_flux, rusanov_flux
+public :: inviscid_flux, physical_flux, roe_flux, hllc_flux, ausm_plus_flux, ausm_plus_up_flux, rusanov_flux, slau_flux
 
 contains
 
@@ -83,6 +85,10 @@ subroutine inviscid_flux(qL, qR, arx, ary, arz, flux, smax, smax_pc)
       call ausm_plus_flux( qLf, qRf, nx, ny, nz, flux )
     case ( 'ausm+up' )
       call ausm_plus_up_flux( qLf, qRf, nx, ny, nz, flux )
+    case ( 'slau' )
+      call slau_flux( qLf, qRf, nx, ny, nz, .false., flux )
+    case ( 'slau2' )
+      call slau_flux( qLf, qRf, nx, ny, nz, .true., flux )
     case ( 'rusanov' )
       call rusanov_flux( qLf, qRf, nx, ny, nz, flux )
     case default
@@ -98,6 +104,17 @@ subroutine inviscid_flux(qL, qR, arx, ary, arz, flux, smax, smax_pc)
 
   if ( present(smax_pc) ) then
     smax_pc = max( precond_speed( qL, cL ), precond_speed( qR, cR ) )
+  endif
+
+  ! SLAU2: on faces with subsonic NORMAL velocity the pressure flux damps the jump of u_n with
+  ! 0.75 rho |V| du_n, i.e. like an acoustic speed 1.5 |V|, whatever the normal Mach number. At high Mach
+  ! number on stream-aligned faces this exceeds |u_n|+c: without it in the time step the scheme diverges.
+  if ( flux_scheme == 'slau2' ) then
+    if ( min( abs( qL(2)*nx + qL(3)*ny + qL(4)*nz )/cL, abs( qR(2)*nx + qR(3)*ny + qR(4)*nz )/cR ) < 1.0_dp ) then
+      z = 1.5_dp*sqrt( 0.5_dp*( sum( qL(2:4)**2 ) + sum( qR(2:4)**2 ) ) )
+      if ( present(smax) ) smax = max( smax, z )
+      if ( present(smax_pc) ) smax_pc = max( smax_pc, z )
+    endif
   endif
 
 contains
@@ -429,6 +446,79 @@ pure subroutine ausm_plus_up_flux(qL, qR, nx, ny, nz, f)
   f(2) = f(2) + p12*nx
   f(3) = f(3) + p12*ny
   f(4) = f(4) + p12*nz
+
+end subroutine
+
+
+pure subroutine slau_flux(qL, qR, nx, ny, nz, second, f)
+!
+! SLAU (second = F): E. Shima & K. Kitamura, AIAA J. 49 (2011) 1693-1709;
+! SLAU2 (second = T): K. Kitamura & E. Shima, J. Comput. Phys. 245 (2013) 62-83. Parameter-free, all-speed.
+!
+!   c = (c_L+c_R)/2,  M_L,R = u_nL,R/c,  Mh = min(1, sqrt((|V_L|^2+|V_R|^2)/2)/c),  chi = (1-Mh)^2,
+!   g = -max(min(M_L,0),-1) min(max(M_R,0),1),   |Vn| = (den_L |u_nL| + den_R |u_nR|)/(den_L+den_R),
+!   |Vn|_L,R = (1-g) |Vn| + g |u_nL,R|,
+!   m = 1/2 [ den_L (u_nL + |Vn|_L) + den_R (u_nR - |Vn|_R) - chi/c (p_R - p_L) ],
+!   beta_L = (2-M_L)(M_L+1)^2/4, beta_R = (2+M_R)(M_R-1)^2/4 for |M| < 1, else the upwind step function,
+!   p = (p_L+p_R)/2 + (beta_L-beta_R)/2 (p_L-p_R) + D (beta_L+beta_R-1),
+!   D = (1-chi) (p_L+p_R)/2                                     (SLAU)
+!   D = sqrt((|V_L|^2+|V_R|^2)/2) c (den_L+den_R)/2             (SLAU2)
+!
+  implicit none
+  real(dp), intent(in) :: qL(nvar), qR(nvar), nx, ny, nz
+  logical, intent(in) :: second
+  real(dp), intent(out) :: f(nvar)
+
+  real(dp) :: unL, unR, c, ML, MR, vrms, Mh, chi, g, vn, vnL, vnR, mdot, bL, bR, pf, diss
+
+  unL = qL(2)*nx + qL(3)*ny + qL(4)*nz
+  unR = qR(2)*nx + qR(3)*ny + qR(4)*nz
+  c = 0.5_dp*( sound_speed( qL(1), qL(5) ) + sound_speed( qR(1), qR(5) ) )
+  ML = unL/c
+  MR = unR/c
+
+  vrms = sqrt( 0.5_dp*( sum( qL(2:4)**2 ) + sum( qR(2:4)**2 ) ) )
+  Mh = min( 1.0_dp, vrms/c )
+  chi = (1.0_dp - Mh)**2
+  g = -max( min(ML,0.0_dp), -1.0_dp )*min( max(MR,0.0_dp), 1.0_dp )
+
+  vn = ( qL(1)*abs(unL) + qR(1)*abs(unR) )/( qL(1) + qR(1) )
+  vnL = (1.0_dp-g)*vn + g*abs(unL)
+  vnR = (1.0_dp-g)*vn + g*abs(unR)
+
+  mdot = 0.5_dp*( qL(1)*(unL+vnL) + qR(1)*(unR-vnR) - chi/c*( qR(5)-qL(5) ) )
+
+  if ( abs(ML) < 1.0_dp ) then
+    bL = 0.25_dp*(2.0_dp-ML)*(ML+1.0_dp)**2
+  else
+    bL = 0.5_dp*( 1.0_dp + sign(1.0_dp,ML) )
+  endif
+  if ( abs(MR) < 1.0_dp ) then
+    bR = 0.25_dp*(2.0_dp+MR)*(MR-1.0_dp)**2
+  else
+    bR = 0.5_dp*( 1.0_dp - sign(1.0_dp,MR) )
+  endif
+
+  if ( second ) then
+    diss = vrms*c*0.5_dp*( qL(1) + qR(1) )
+  else
+    diss = (1.0_dp-chi)*0.5_dp*( qL(5) + qR(5) )
+  endif
+  pf = 0.5_dp*( qL(5)+qR(5) ) + 0.5_dp*( bL-bR )*( qL(5)-qR(5) ) + diss*( bL+bR-1.0_dp )
+
+  if ( mdot >= 0.0_dp ) then
+    f(1) = mdot
+    f(2:4) = mdot*qL(2:4)
+    f(5) = mdot*total_enthalpy(qL)
+  else
+    f(1) = mdot
+    f(2:4) = mdot*qR(2:4)
+    f(5) = mdot*total_enthalpy(qR)
+  endif
+
+  f(2) = f(2) + pf*nx
+  f(3) = f(3) + pf*ny
+  f(4) = f(4) + pf*nz
 
 end subroutine
 

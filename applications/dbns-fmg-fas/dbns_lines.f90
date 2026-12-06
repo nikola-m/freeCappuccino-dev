@@ -347,7 +347,7 @@ end subroutine
 ! Matrices and solves
 !=======================================================================================================
 
-subroutine line_prepare(ls, nc, w, vol, a0, dt, cfl, dtau)
+subroutine line_prepare(ls, nc, w, vol, a0, dt, cfl, dtau, mut)
 !
 ! First stage of a pseudo step: the pseudo time step of the line cells (from their off-line faces), the block
 ! tridiagonal matrix M of every line from the state w, and its block LU factorisation. dtau on entry: the
@@ -358,6 +358,7 @@ subroutine line_prepare(ls, nc, w, vol, a0, dt, cfl, dtau)
   integer,  intent(in) :: nc
   real(dp), intent(in) :: w(nvar,nc), vol(nc), a0, dt, cfl
   real(dp), intent(inout) :: dtau(nc)
+  real(dp), intent(in) :: mut(nc)     ! eddy viscosity (zero without a model)
 
   real(dp), allocatable :: q(:,:), offb(:)
   real(dp) :: qa(nvar), qb(nvar), qf(nvar), n(3), are, lam, nu, ja(nvar,nvar), jb(nvar,nvar), pm(nvar,nvar), &
@@ -393,6 +394,7 @@ subroutine line_prepare(ls, nc, w, vol, a0, dt, cfl, dtau)
       call flux_jacobian( qa, n, are, ja )
       call flux_jacobian( qb, n, are, jb )
       call face_coefficients( qa, qb, n, are, lam, nu )
+      if ( viscous ) nu = nu + gamma*(mut(a)+mut(b))/(Pr_t*(qa(1)+qb(1)))
       qf = 0.5_dp*( qa + qb )
       call pinv_matrix( qf, pm )
       db = 0.5_dp*lam*pm
@@ -422,7 +424,7 @@ subroutine line_prepare(ls, nc, w, vol, a0, dt, cfl, dtau)
     if ( .not. ls%bon(k) ) then
       ! across the line: explicit, part of the pseudo time step
       offb(pos) = offb(pos) + lam
-      if ( viscous ) offb(pos) = offb(pos) + 2.0_dp*are*nu_b( qa )/ls%bdn(k)
+      if ( viscous ) offb(pos) = offb(pos) + 2.0_dp*are*(nu_b( qa ) + gamma*mut(a)/(Pr_t*qa(1)))/ls%bdn(k)
       cycle
     endif
     call pinv_matrix( qa, pm )
@@ -447,6 +449,7 @@ subroutine line_prepare(ls, nc, w, vol, a0, dt, cfl, dtau)
       if ( are <= 0.0_dp ) cycle
       n = ls%osf(:,kk)/are
       call face_coefficients( qa, qb, n, are, lam, nu )
+      if ( viscous ) nu = nu + gamma*(mut(i)+mut(ls%onb(kk)))/(Pr_t*(qa(1)+qb(1)))
       off = off + lam + 2.0_dp*nu*are/ls%od(kk)
     enddo
     dtl = dtau(i)*dtau_ratio_max

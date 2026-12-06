@@ -55,8 +55,9 @@ module dbns_dualtime
 use types
 use geometry, only: numCells, vol, xc, yc, zc
 use dbns_parameters
-use dbns_fields, only: con, con0, conk, con_nm1, gres, res, specrad, specrad_pc
+use dbns_fields, only: con, con0, conk, con_nm1, gres, res, specrad, specrad_pc, mu_t
 use dbns_residual, only: compute_residual
+use dbns_turbulence, only: turb_stage, turb_new_step, turb_finish_step
 use dbns_lines, only: fine_lines, line_prepare, line_stage
 
 implicit none
@@ -64,9 +65,10 @@ implicit none
 private
 
 real(dp) :: dt_old = 0.0_dp   ! previous physical time step (variable-step BDF2)
+integer  :: npos_fix = 0       ! cell-stage updates rejected by positivity_fix since the last monitor line
 integer  :: nold = 0          ! 1 when con_nm1 holds a valid time level n-1
 
-public :: dt_old, nold
+public :: dt_old, nold, npos_fix
 public :: advance_dual_step, steady_iteration, precondition, precondition_state
 public :: dual_step_setup, dual_step_finish, pseudo_time_step, fine_operator, residual_norm
 
@@ -139,6 +141,8 @@ subroutine dual_step_setup(dt, a0, a1, a2)
     a0 = 1.0_dp; a1 = -1.0_dp; a2 = 0.0_dp
   endif
 
+  if ( turbulent ) call turb_new_step
+
 end subroutine
 
 
@@ -146,6 +150,7 @@ subroutine dual_step_finish(dt)
 ! Shift the time levels after a converged physical step (con0 holds level n).
   implicit none
   real(dp), intent(in) :: dt
+  if ( turbulent ) call turb_finish_step
   con_nm1 = con0
   dt_old = dt
   nold = 1
@@ -253,7 +258,7 @@ subroutine pseudo_time_step(a0, a1, a2, dt, rnorm)
       ! (den, den*c, den*E), so that the number is dimensionless and comparable between cases
       rnorm = residual_norm( numCells, con, gres )
       ! Line-implicit cells: larger pseudo time step (off-line faces only) and the block matrices
-      if ( uselines ) call line_prepare( fine_lines, numCells, con, vol, a0, dt, mg_line_cfl, dtau )
+      if ( uselines ) call line_prepare( fine_lines, numCells, con, vol, a0, dt, mg_line_cfl, dtau, mu_t(1:numCells) )
     endif
 
     do inp = 1, numCells
@@ -262,6 +267,9 @@ subroutine pseudo_time_step(a0, a1, a2, dt, rnorm)
     enddo
 
     if ( uselines ) gsave = gres
+
+    ! k, omega: same stage, loosely coupled, with the mass fluxes of this residual evaluation
+    if ( turbulent ) call turb_stage( istage, alpha(istage), dtau, a0, a1, a2, dt )
 
     if ( preconditioning ) call precondition( gres, sdt )
 
@@ -272,9 +280,28 @@ subroutine pseudo_time_step(a0, a1, a2, dt, rnorm)
 
     if ( uselines ) call line_stage( fine_lines, numCells, vol, alpha(istage), gsave, conk, con )
 
+    if ( positivity_fix ) then
+      do inp = 1, numCells
+        if ( .not. admissible( con(:,inp) ) ) then
+          con(:,inp) = conk(:,inp)
+          npos_fix = npos_fix + 1
+        endif
+      enddo
+    endif
+
   enddo
 
 end subroutine
+
+
+pure logical function admissible(wc)
+! Positive density and internal energy.
+  implicit none
+  real(dp), intent(in) :: wc(nvar)
+  admissible = .false.
+  if ( .not. wc(1) > 0.0_dp ) return
+  admissible = ( wc(5) - 0.5_dp*sum(wc(2:4)**2)/wc(1) > 0.0_dp )
+end function
 
 
 subroutine precondition(g, sdt)

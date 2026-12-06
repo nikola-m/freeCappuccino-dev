@@ -14,6 +14,8 @@ dbns_fluxes.f90
 dbns_fields.f90
 dbns_boundary.f90
 dbns_sgs.f90
+dbns_walldist.f90
+dbns_turbulence.f90
 dbns_residual.f90
 dbns_time.f90
 dbns_lines.f90

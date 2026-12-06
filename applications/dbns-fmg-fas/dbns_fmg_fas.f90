@@ -40,10 +40,11 @@ use dbns_physics
 use dbns_fields
 use dbns_residual, only: update_primitive_fields
 use dbns_time, only: advance_one_step
-use dbns_dualtime, only: advance_dual_step, steady_iteration, dt_old, nold
+use dbns_dualtime, only: advance_dual_step, steady_iteration, dt_old, nold, npos_fix
 use dbns_multigrid, only: mg_init, mg_steady_iteration, mg_advance_dual_step, mg_fmg_prelim
 use dbns_agglomeration, only: nlev
 use dbns_output
+use dbns_turbulence, only: turb_init
 
 implicit none
 
@@ -85,6 +86,8 @@ call allocate_dbns_fields
 
 call initialize_dbns
 
+if ( turbulent ) call turb_init
+
 use_mg = .false.
 if ( mg_levels > 1 .or. mg_smoother == 'line' ) then
   call mg_init
@@ -102,6 +105,11 @@ dual = ( time_scheme == 'dual' )
 converged = .false.
 
 if ( restart ) call read_restart( itime, time, dt_old, nold, rnorm_ref )
+if ( restart .and. restart_reset ) then
+  itime = 0; time = 0.0_dp; nold = 0; rnorm_ref = 0.0_dp
+  call clear_outputs
+  call clear_samples
+endif
 istart = itime
 
 ! First output time after the start time
@@ -188,6 +196,11 @@ time_loop: do
     else
       call write_monitor( itime, time, dt )
     endif
+  endif
+
+  if ( mod(itime, max(monitor_interval,1)) == 0 .and. npos_fix > 0 ) then
+    write(*,'(4x,a,i0)') 'positivity_fix: rejected cell updates since the last report: ', npos_fix
+    npos_fix = 0
   endif
 
   write_now = .false.

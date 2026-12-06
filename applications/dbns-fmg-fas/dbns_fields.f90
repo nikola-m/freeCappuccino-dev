@@ -19,7 +19,7 @@ module dbns_fields
 !   Reference boundary data (read from the boundary part of 0/U, 0/p, 0/T) are kept in qbnd and Tbnd.
 !
 use types
-use geometry, only: numCells, numTotal, numBoundaryFaces, numBoundaries
+use geometry, only: numCells, numTotal, numFaces, numBoundaryFaces, numBoundaries
 use dbns_parameters, only: nvar
 
 implicit none
@@ -50,10 +50,16 @@ real(dp), dimension(:,:), allocatable :: con_nm1, gres
 ! Subgrid-scale eddy viscosity [numTotal] (ghost positions: wall -> 0, else copy of the owner)
 real(dp), dimension(:), allocatable :: mu_t
 
+! RANS model: k, omega [numTotal] (boundary positions: face values), face mass fluxes [numFaces]
+real(dp), dimension(:), allocatable :: tk, tw, mflux
+
 ! Reference boundary states (primitive) from the 0/ files, and wall temperature [.,numBoundaryFaces]
 real(dp), dimension(:,:), allocatable :: qbnd
 real(dp), dimension(:), allocatable :: Tbnd
 logical,  dimension(:), allocatable :: isothermal   ! per boundary region: T Dirichlet in 0/T on a wall
+
+! Pressure shock sensor of the limiter damping, sigma^power [numCells]
+real(dp), dimension(:), allocatable :: pdamp
 
 ! Work array
 real(dp), dimension(:), allocatable :: phiw
@@ -75,6 +81,10 @@ subroutine allocate_dbns_fields
   allocate( con_nm1(nvar,numCells), gres(nvar,numCells), mu_t(numTotal) )
   allocate( qbnd(nvar,numBoundaryFaces), Tbnd(numBoundaryFaces), isothermal(numBoundaries) )
   allocate( phiw(numTotal) )
+  allocate( pdamp(numCells) )
+  pdamp = 1.0_dp
+  allocate( mflux(numFaces) )
+  mflux = 0.0_dp
 
   den = 0.0_dp; u = 0.0_dp; v = 0.0_dp; w = 0.0_dp; p = 0.0_dp; T = 0.0_dp
   dDendxi = 0.0_dp; dUdxi = 0.0_dp; dVdxi = 0.0_dp; dWdxi = 0.0_dp; dPdxi = 0.0_dp

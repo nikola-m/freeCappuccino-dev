@@ -1,0 +1,16 @@
+#!/bin/bash
+# Usage: bash Allrun [level] [dir]      level: tiny | coarse (default) | medium | fine | xfine
+# Generates the 3D case, runs the first-order start and the second-order steady stage, post-processes.
+# Dual time stepping afterwards:  cd <dir> && <repo>/bin/dbns-fmg-fas dbns-dual.nml
+set -e
+here=$(cd "$(dirname "$0")" && pwd)
+repo=$(cd "$here/../.." && pwd)
+level=${1:-coarse}
+dir=${2:-swbli_$level}
+bin=$repo/bin/dbns-fmg-fas
+[ -x "$bin" ] || make -C "$repo" execut=bin/dbns-fmg-fas makefile_dir=applications/dbns-fmg-fas BUILD_DIR=build-dbns-fmg-fas
+python3 "$here/mkswbli.py" "$dir" --level "$level"
+cd "$dir"
+"$bin" dbns-start.nml  > log.start
+"$bin" dbns-steady.nml > log.steady
+python3 "$here/postswbli.py" . --png swbli

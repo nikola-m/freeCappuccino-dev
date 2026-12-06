@@ -97,6 +97,52 @@ subroutine field_gradient(phi, dPhidxi, limiter)
 end subroutine
 
 
+subroutine pressure_damping
+!
+! Pressure-based damping of the limited reconstruction near strong shocks (used with 'Barth-Jespersen', valid
+! with any limiter). Sensor of the shock-stable RoeM scheme (S.-S. Kim, C. Kim, O.-H. Rho & S.K. Hong,
+! J. Comput. Phys. 185 (2003) 342): P_f = min(p_P/p_N, p_N/p_P) on a face, taken here as the minimum over all
+! faces of the cell (ghost cells included with limiter_ghosts):
+!
+!   sigma_P = min_f P_f,      grad q_P <- sigma_P^power  psi_limiter  grad q_P,   q = den, u, v, w, p.
+!
+! sigma = 1 - O(h) in smooth flow (second order retained), sigma << 1 across a captured strong shock
+! (reconstruction close to first order).
+!
+  implicit none
+  integer :: iface, i, ijp, ijn, ijb, inp
+  real(dp) :: r
+
+  pdamp = 1.0_dp
+  do iface = 1, numInnerFaces
+    ijp = owner(iface)
+    ijn = neighbour(iface)
+    r = min( p(ijp), p(ijn) )/max( p(ijp), p(ijn) )
+    pdamp(ijp) = min( pdamp(ijp), r )
+    pdamp(ijn) = min( pdamp(ijn), r )
+  enddo
+  if ( limiter_ghosts ) then
+    do i = 1, numBoundaryFaces
+      iface = numInnerFaces + i
+      ijp = owner(iface)
+      ijb = numCells + i
+      r = min( p(ijp), p(ijb) )/max( p(ijp), p(ijb), 1.0e-30_dp )
+      pdamp(ijp) = min( pdamp(ijp), max( r, 0.0_dp ) )
+    enddo
+  endif
+
+  do inp = 1, numCells
+    pdamp(inp) = pdamp(inp)**pressure_damping_power
+    dDendxi(:,inp) = pdamp(inp)*dDendxi(:,inp)
+    dUdxi(:,inp)   = pdamp(inp)*dUdxi(:,inp)
+    dVdxi(:,inp)   = pdamp(inp)*dVdxi(:,inp)
+    dWdxi(:,inp)   = pdamp(inp)*dWdxi(:,inp)
+    dPdxi(:,inp)   = pdamp(inp)*dPdxi(:,inp)
+  enddo
+
+end subroutine
+
+
 subroutine compute_residual
 !
 ! res(:,1:numCells) = - sum over faces of (inviscid - viscous) numerical fluxes for the state in con.
@@ -124,6 +170,7 @@ subroutine compute_residual
     call field_gradient( v,   dVdxi,   slope_limiter )
     call field_gradient( w,   dWdxi,   slope_limiter )
     call field_gradient( p,   dPdxi,   slope_limiter )
+    if ( limiter_pressure_damping ) call pressure_damping
   endif
 
   if ( viscous ) then
@@ -158,6 +205,7 @@ subroutine compute_residual
     endif
 
     call inviscid_flux( qL, qR, arx(iface), ary(iface), arz(iface), flux, smax, smax_pc )
+    mflux(iface) = flux(1)
 
     are = sqrt( arx(iface)**2 + ary(iface)**2 + arz(iface)**2 )
 
@@ -209,11 +257,12 @@ subroutine compute_residual
       call boundary_state( ib, iface, ijb-numCells, qL, qR )
 
       call inviscid_flux( qL, qR, arx(iface), ary(iface), arz(iface), flux, smax, smax_pc )
+      mflux(iface) = flux(1)
 
       are = sqrt( arx(iface)**2 + ary(iface)**2 + arz(iface)**2 )
 
       if ( viscous ) then
-        call viscous_flux_boundary( iface, ijp, ijb, fvis, nu_eff, dist )
+        call viscous_flux_boundary( ib, iface, ijp, ijb, fvis, nu_eff, dist )
         flux = flux - fvis
         smax = smax + 2.0_dp*nu_eff/dist
         smax_pc = smax_pc + 2.0_dp*nu_eff/dist
@@ -321,7 +370,7 @@ subroutine viscous_flux_inner(iface, ijp, ijn, fvis, nu_eff)
 
   mu = dynamic_viscosity(Tf)
   kc = thermal_conductivity(mu)
-  if ( sgs_model /= 'none' ) then
+  if ( has_mut ) then
     mut = (1.0_dp-lam)*mu_t(ijp) + lam*mu_t(ijn)
     mu = mu + mut
     kc = kc + mut*cp_gas/Pr_t
@@ -334,13 +383,13 @@ subroutine viscous_flux_inner(iface, ijp, ijn, fvis, nu_eff)
 end subroutine
 
 
-subroutine viscous_flux_boundary(iface, ijp, ijb, fvis, nu_eff, dn)
+subroutine viscous_flux_boundary(ibz, iface, ijp, ijb, fvis, nu_eff, dn)
 !
 ! Boundary face: face value = 0.5*(owner + ghost); the normal derivative is (phi_f - phi_P)/dn,
 ! dn = normal distance of the owner centre to the face, the tangential part comes from the owner gradient.
 !
   implicit none
-  integer, intent(in) :: iface, ijp, ijb
+  integer, intent(in) :: ibz, iface, ijp, ijb
   real(dp), intent(out) :: fvis(nvar), nu_eff, dn
 
   real(dp) :: are, n(3), gu(3), gv(3), gw(3), gT(3), uf, vf, wf, Tf, denf, mu, kc
@@ -353,6 +402,8 @@ subroutine viscous_flux_boundary(iface, ijp, ijb, fvis, nu_eff, dn)
   vf   = 0.5_dp*( v(ijp)   + v(ijb) )
   wf   = 0.5_dp*( w(ijp)   + w(ijb) )
   Tf   = 0.5_dp*( T(ijp)   + T(ijb) )
+  ! Isothermal wall: the face temperature is the wall temperature, also where the ghost value is limited
+  if ( isothermal(ibz) ) Tf = Tbnd(iface-numInnerFaces)
   denf = 0.5_dp*( den(ijp) + den(ijb) )
 
   gu = dUdxiv(:,ijp) + ( (uf-u(ijp))/dn - dot_product(dUdxiv(:,ijp),n) )*n
@@ -362,7 +413,7 @@ subroutine viscous_flux_boundary(iface, ijp, ijb, fvis, nu_eff, dn)
 
   mu = dynamic_viscosity(Tf)
   kc = thermal_conductivity(mu)
-  if ( sgs_model /= 'none' ) then
+  if ( has_mut ) then
     ! mu_t(ijb) is the face value of the eddy viscosity (0 at walls), see dbns_sgs
     mu = mu + mu_t(ijb)
     kc = kc + mu_t(ijb)*cp_gas/Pr_t

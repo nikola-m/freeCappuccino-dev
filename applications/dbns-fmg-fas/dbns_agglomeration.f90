@@ -63,6 +63,7 @@ type mg_level
   ! solution storage of the coarse levels (level 1 uses the global arrays of dbns_fields)
   real(dp), allocatable :: con(:,:), con_r(:,:), force(:,:), con0(:,:), con_nm1(:,:), conk(:,:), g(:,:)
   real(dp), allocatable :: res(:,:), specrad(:), specrad_pc(:), dtau(:), sdt(:)
+  real(dp), allocatable :: mut(:)                    ! eddy viscosity (volume-weighted from the fine level)
   type(line_set) :: lines                           ! lines of the block line-implicit smoother (levels >= 2)
 end type
 
@@ -122,7 +123,8 @@ subroutine build_levels
     associate( L_ => lev(l) )
       allocate( L_%con(nvar,L_%nc), L_%con_r(nvar,L_%nc), L_%force(nvar,L_%nc), L_%con0(nvar,L_%nc), &
                 L_%con_nm1(nvar,L_%nc), L_%conk(nvar,L_%nc), L_%g(nvar,L_%nc), L_%res(nvar,L_%nc), &
-                L_%specrad(L_%nc), L_%specrad_pc(L_%nc), L_%dtau(L_%nc), L_%sdt(L_%nc) )
+                L_%specrad(L_%nc), L_%specrad_pc(L_%nc), L_%dtau(L_%nc), L_%sdt(L_%nc), L_%mut(L_%nc) )
+      L_%mut = 0.0_dp
       L_%con = 0.0_dp; L_%con_r = 0.0_dp; L_%force = 0.0_dp; L_%con0 = 0.0_dp; L_%con_nm1 = 0.0_dp
       L_%conk = 0.0_dp; L_%g = 0.0_dp; L_%res = 0.0_dp; L_%specrad = 0.0_dp; L_%specrad_pc = 0.0_dp
       L_%dtau = 0.0_dp; L_%sdt = 0.0_dp

@@ -93,7 +93,9 @@ subroutine boundary_ghost(ib, nx, ny, nz, qref, Tref, qi, qg)
         ! Face temperature = wall temperature, pressure extrapolated
         Ti = temperature( qi(1), qi(5) )
         Tg = 2.0_dp*Tref - Ti
-        if ( Tg <= 0.0_dp ) Tg = Ti
+        ! T_P > 2 T_wall (hot gas next to a cold wall): keep a positive ghost temperature below the wall value
+        ! (the viscous flux takes the wall temperature itself)
+        Tg = max( Tg, 0.2_dp*Tref )
         qg(1) = qi(5)/( Rgas*Tg )
       endif
     else

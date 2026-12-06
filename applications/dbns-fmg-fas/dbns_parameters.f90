@@ -46,10 +46,21 @@ character(len=12) :: sgs_model = 'none'
 real(dp) :: C_sgs = -1.0_dp         ! model constant (<0: model default: Smagorinsky 0.17, WALE 0.325, sigma 1.35, Vreman 0.0681)
 real(dp) :: Pr_t = 0.9_dp           ! turbulent Prandtl number (k_t = mu_t cp / Pr_t)
 
+! RANS turbulence model (needs viscous, time_scheme = 'steady' or 'dual'): 'none', 'sst'
+character(len=12) :: turbulence_model = 'none'
+character(len=12) :: turb_production = 'vorticity'  ! 'vorticity' (SST-V) | 'strain' in the production terms
+character(len=12) :: turb_limiter = 'strain'        ! 'strain' (SST-2003) | 'vorticity' in the mu_t limiter
+real(dp) :: turb_a1 = 0.31_dp          ! Bradshaw constant of the mu_t limiter (smaller: earlier separation)
+real(dp) :: turb_Tu = 2.0e-3_dp        ! free-stream turbulence intensity
+real(dp) :: turb_mut_ratio = 0.1_dp    ! free-stream mu_t/mu
+real(dp) :: turb_dtau_factor = 5.0_dp  ! pseudo time step of k, omega relative to the mean flow
+logical  :: turb_second_order = .false. ! second-order (limited) upwind convection of k, omega
+logical  :: write_wall = .true.        ! write vtk/wall_<step>.dat (p, heat flux, shear, y+) with the solution
+
 !
 ! > Spatial discretization
 !
-character(len=12) :: flux_scheme = 'hllc'            ! 'roe', 'hllc', 'ausm+', 'ausm+up', 'rusanov'
+character(len=12) :: flux_scheme = 'hllc'            ! 'roe', 'hllc', 'ausm+', 'ausm+up', 'slau', 'slau2', 'rusanov'
 logical  :: lowmach_fix = .false.                    ! Thornber et al. (2008) velocity-jump scaling of the face states
                                                      ! (any flux): correct pressure scaling for M -> 0
 real(dp) :: entropy_fix = 0.1_dp                     ! Harten entropy fix for Roe, fraction of (|un|+c)
@@ -58,6 +69,8 @@ character(len=20) :: gradient_scheme = 'gauss'       ! 'gauss', 'lsq', 'wlsq' (f
 character(len=20) :: slope_limiter = 'Venkatakrishnan'  ! face-based fC limiters: 'Barth-Jespersen', 'Venkatakrishnan', 'Michalak', 'none'
 real(dp) :: venkat_K = 0.01_dp                           ! Venkatakrishnan eps^2 = K^3 (vol/vol_tot) range^2
 logical :: limiter_ghosts = .true.                       ! ghost-cell values enter the limiter bounds
+logical :: limiter_pressure_damping = .false.            ! multiply the limited gradients by sigma^power, sigma = min over
+real(dp) :: pressure_damping_power = 3.0_dp              ! the cell faces of min(p_P/p_N, p_N/p_P) (shock sensor of RoeM)
 
 !
 ! > Time integration
@@ -75,6 +88,7 @@ integer  :: bdf_order = 2                  ! 'dual': physical time BDF1 or BDF2 
 integer  :: inner_iterations = 50          ! 'dual': max pseudo-time iterations per physical step
 real(dp) :: inner_tolerance = 1.0e-3_dp    ! 'dual': stop when the residual has dropped by this factor
 real(dp) :: pseudo_cfl = 1.5_dp            ! CFL number of the 4-stage pseudo-time scheme
+logical  :: positivity_fix = .true.        ! fine grid: a cell whose stage state is not physical keeps its old state
 logical  :: local_dtau = .true.            ! local (per cell) pseudo time step
 real(dp) :: steady_tolerance = 1.0e-8_dp   ! 'steady': stop when the residual has dropped by this factor
 
@@ -82,6 +96,10 @@ real(dp) :: steady_tolerance = 1.0e-8_dp   ! 'steady': stop when the residual ha
 logical  :: preconditioning = .false.
 real(dp) :: mach_floor = 0.1_dp            ! lower bound of the reference Mach number (about the free-stream Mach);
                                            ! also the cut-off Mach number of 'ausm+up'
+
+! Derived
+logical :: has_mut = .false.     ! eddy viscosity present (SGS or RANS)
+logical :: turbulent = .false.   ! RANS model active
 
 ! Derived (set by dbns_dualtime): velocity scale of the physical time step, L_ref/(pi dt), used as a lower
 ! bound of the reference velocity of the preconditioner in dual time stepping (unsteady preconditioning,
@@ -95,6 +113,7 @@ real(dp) :: unsteady_lref = -1.0_dp
 
 ! Restart
 logical  :: restart = .false.              ! start from restart_file
+logical  :: restart_reset = .false.        ! restart the solution only: step = 0, t = 0 (e.g. dual time from a steady run)
 character(len=80) :: restart_file = 'restart_dbns'   ! written together with every solution output
 
 !
@@ -144,7 +163,10 @@ character(len=40) :: input_file = 'dbns.nml'
 namelist /dbns_input/ title, mesh_format, &
                       gamma, Rgas, Prandtl, viscous, viscosity_law, mu_ref, T_ref, S_suth, &
                       flux_scheme, entropy_fix, reconstruction, gradient_scheme, slope_limiter, venkat_K, limiter_ghosts, &
+                      limiter_pressure_damping, pressure_damping_power, &
                       lowmach_fix, sgs_model, C_sgs, Pr_t, &
+                      turbulence_model, turb_production, turb_limiter, turb_a1, turb_Tu, turb_mut_ratio, &
+                      turb_dtau_factor, turb_second_order, write_wall, positivity_fix, restart_reset, &
                       time_scheme, cfl, dt_fixed, t_end, max_steps, &
                       bdf_order, inner_iterations, inner_tolerance, pseudo_cfl, local_dtau, steady_tolerance, &
                       preconditioning, mach_floor, unsteady_lref, restart, restart_file, &
@@ -200,9 +222,9 @@ subroutine read_dbns_input
   enddo
 
   select case ( flux_scheme )
-    case ( 'roe', 'hllc', 'ausm+', 'ausm+up', 'rusanov' )
+    case ( 'roe', 'hllc', 'ausm+', 'ausm+up', 'slau', 'slau2', 'rusanov' )
     case default
-      write(*,'(a)') "  dbns: unknown flux_scheme '"//trim(flux_scheme)//"' (roe, hllc, ausm+, ausm+up, rusanov)"
+      write(*,'(a)') "  dbns: unknown flux_scheme '"//trim(flux_scheme)//"' (roe, hllc, ausm+, ausm+up, slau, slau2, rusanov)"
       stop
   end select
 
@@ -242,6 +264,21 @@ subroutine read_dbns_input
       case ( 'vreman' );      C_sgs = 0.0681_dp
     end select
   endif
+
+  select case ( turbulence_model )
+    case ( 'none' )
+    case ( 'sst' )
+      if ( .not. viscous .or. sgs_model /= 'none' .or. .not. any( time_scheme == ['dual  ', 'steady'] ) ) then
+        write(*,'(a)') "  dbns: turbulence_model = 'sst' needs viscous = T, no sgs_model, time_scheme 'steady' or 'dual'"
+        stop
+      endif
+      mg_fmg = .false.
+    case default
+      write(*,'(a)') "  dbns: unknown turbulence_model '"//trim(turbulence_model)//"' (none, sst)"
+      stop
+  end select
+  has_mut = ( sgs_model /= 'none' .or. turbulence_model /= 'none' )
+  turbulent = ( turbulence_model /= 'none' )
 
   select case ( gradient_scheme )
     case ( 'gauss', 'lsq', 'wlsq' )
@@ -307,6 +344,7 @@ subroutine read_dbns_input
   write(*,'(4x,a,a)')      'title           = ', trim(title)
   write(*,'(4x,a,a)')      'flux_scheme     = ', trim(flux_scheme)
   write(*,'(4x,a,a)')      'reconstruction  = ', trim(reconstruction)
+  if ( limiter_pressure_damping ) write(*,'(4x,a,f5.2)') 'pressure damping of the limiter, power = ', pressure_damping_power
   write(*,'(4x,a,a)')      'gradient_scheme = ', trim(gradient_scheme)
   write(*,'(4x,a,a)')      'slope_limiter   = ', trim(slope_limiter)
   write(*,'(4x,a,a)')      'time_scheme     = ', trim(time_scheme)

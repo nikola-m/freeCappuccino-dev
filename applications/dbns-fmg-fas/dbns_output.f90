@@ -15,7 +15,8 @@ use utils, only: get_unit
 use output, only: vtu_write_XML_header, vtu_write_XML_scalar_field, vtu_write_XML_vector_field, &
                   vtu_write_XML_meshdata
 use dbns_parameters
-use dbns_physics, only: sound_speed
+use dbns_physics, only: sound_speed, dynamic_viscosity, thermal_conductivity
+use dbns_turbulence, only: turb_write_restart, turb_read_restart, turb_residual
 use dbns_fields
 
 implicit none
@@ -82,6 +83,8 @@ subroutine write_monitor(itime, time, dt, ninner, rres)
   write( monitor_unit, '(i8,1x,10(es15.7,1x),i6,1x,es15.7)' ) itime, time, dt, rnorm, minval(p(1:numCells)), &
                                                 maxval(p(1:numCells)), mach_max, nin, rr
   flush( monitor_unit )
+  if ( turbulent ) write(*,'(4x,a,es10.3,a,es10.3)') 'SST: rms(domega/omega) = ', turb_residual, &
+                                                     '   max mu_t = ', maxval(mu_t(1:numCells))
 
   if ( present(rres) ) then
     write(*,'(2x,a,i8,a,es12.5,a,es11.4,a,es11.4,a,i4,a,es10.3,a,2es11.4)') 'step ', itime, '  t = ', time, &
@@ -125,7 +128,11 @@ subroutine write_solution(itime, time)
   call vtu_write_XML_scalar_field( ounit, 'p', p(1:numCells) )
   call vtu_write_XML_scalar_field( ounit, 'T', T(1:numCells) )
   call vtu_write_XML_scalar_field( ounit, 'Mach', mach )
-  if ( sgs_model /= 'none' ) call vtu_write_XML_scalar_field( ounit, 'mu_t', mu_t(1:numCells) )
+  if ( has_mut ) call vtu_write_XML_scalar_field( ounit, 'mu_t', mu_t(1:numCells) )
+  if ( turbulent ) then
+    call vtu_write_XML_scalar_field( ounit, 'k', tk(1:numCells) )
+    call vtu_write_XML_scalar_field( ounit, 'omega', tw(1:numCells) )
+  endif
   if ( allocated(agg_map) .and. mg_write_levels ) then
     do i = 1, size(agg_map,2)
       write(fieldname,'(a,i0)') 'agglomerate_L', i+1
@@ -139,9 +146,11 @@ subroutine write_solution(itime, time)
   write( ounit, '(a,es22.14,a,i0)' ) '# time = ', time, '  step = ', itime
   write( ounit, '(a)' ) '# x y z den u v w p T Mach'
   do inp = 1, numCells
-    write( ounit, '(10es16.8)' ) xc(inp), yc(inp), zc(inp), den(inp), u(inp), v(inp), w(inp), p(inp), T(inp), mach(inp)
+    write( ounit, '(10es17.8e3)' ) xc(inp), yc(inp), zc(inp), den(inp), u(inp), v(inp), w(inp), p(inp), T(inp), mach(inp)
   enddo
   close( ounit )
+
+  if ( write_wall .and. viscous ) call write_wall_data( 'vtk/wall_'//trim(stepchar)//'.dat', time )
 
   ! ParaView collection with physical times
   if ( noutputs < size(output_time) ) then
@@ -166,6 +175,58 @@ subroutine write_solution(itime, time)
 
   write(*,'(2x,a,es14.6)') 'Solution written: vtk/dbns_'//trim(stepchar)//'.vtu, t = ', time
 
+end subroutine
+
+
+subroutine write_wall_data(fname, time)
+!
+! Wall faces: patch, face centre, area, wall pressure (owner cell), heat flux INTO the wall [W/m2]
+! (k_lam (T_P - T_w)/d, zero on adiabatic walls), shear stress vector of the fluid on the wall, y+ of the
+! first cell centre.
+!
+  implicit none
+  character(len=*), intent(in) :: fname
+  real(dp), intent(in) :: time
+
+  integer :: ounit, ib, i, iface, ijp, ijb
+  real(dp) :: are, n(3), dn, Tw, mu, du(3), tau(3), q, utau, yp, denw
+
+  if ( .not. any( bctype(1:numBoundaries) == 'wall' ) ) return
+  call get_unit( ounit )
+  open( unit=ounit, file=fname )
+  write( ounit, '(a,es22.14)' ) '# time = ', time
+  write( ounit, '(a)' ) '# patch xf yf zf area p qw taux tauy tauz yplus'
+  do ib = 1, numBoundaries
+    if ( bctype(ib) /= 'wall' ) cycle
+    do i = 1, nfaces(ib)
+      iface = startFace(ib) + i
+      ijp = owner(iface)
+      ijb = iBndValueStart(ib) + i
+      are = sqrt( arx(iface)**2 + ary(iface)**2 + arz(iface)**2 )
+      n = [ arx(iface), ary(iface), arz(iface) ]/are
+      dn = (xf(iface)-xc(ijp))*n(1) + (yf(iface)-yc(ijp))*n(2) + (zf(iface)-zc(ijp))*n(3)
+      Tw = 0.5_dp*( T(ijp) + T(ijb) )
+      if ( isothermal(ib) ) Tw = Tbnd(iface-numInnerFaces)
+      mu = dynamic_viscosity( Tw )
+      q = thermal_conductivity( mu )*( T(ijp) - Tw )/dn
+      du = [ u(ijp), v(ijp), w(ijp) ] - 0.5_dp*[ u(ijp)+u(ijb), v(ijp)+v(ijb), w(ijp)+w(ijb) ]
+      du = du - dot_product(du,n)*n
+      tau = mu*du/dn
+      denw = p(ijp)/( Rgas*Tw )
+      utau = sqrt( sqrt(sum(tau**2))/denw )
+      yp = denw*utau*dn/mu
+      write( ounit, '(a,1x,10es17.8e3)' ) trim(bcname(ib)), xf(iface), yf(iface), zf(iface), are, p(ijp), q, tau, yp
+    enddo
+  enddo
+  close( ounit )
+
+end subroutine
+
+
+subroutine clear_outputs
+! Forget the outputs listed in the restart file (restart_reset).
+  implicit none
+  noutputs = 0
 end subroutine
 
 
@@ -194,7 +255,7 @@ subroutine write_samples(time)
       do i = 1, nfaces(ib)
         iface = startFace(ib) + i
         ijp = owner(iface)
-        write( sunit, '(8es16.8)' ) xf(iface), yf(iface), zf(iface), den(ijp), u(ijp), v(ijp), w(ijp), p(ijp)
+        write( sunit, '(8es17.8e3)' ) xf(iface), yf(iface), zf(iface), den(ijp), u(ijp), v(ijp), w(ijp), p(ijp)
       enddo
       close( sunit )
     enddo
@@ -243,6 +304,7 @@ subroutine write_restart(itime, time, dt_old, nold, rnorm_ref)
   write( runit ) con
   write( runit ) con_nm1
   write( runit ) output_time(1:noutputs), output_file(1:noutputs)
+  if ( turbulent ) call turb_write_restart( runit )
   close( runit )
 
 end subroutine
@@ -280,6 +342,7 @@ subroutine read_restart(itime, time, dt_old, nold, rnorm_ref)
   read( runit ) con
   read( runit ) con_nm1
   read( runit ) output_time(1:noutputs), output_file(1:noutputs)
+  if ( turbulent ) call turb_read_restart( runit )
   close( runit )
 
   write(*,'(a,i0,a,es14.6)') '  dbns: restarted from '//trim(restart_file)//' at step ', itime, ', t = ', time
