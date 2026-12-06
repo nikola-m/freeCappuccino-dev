@@ -35,3 +35,6 @@ make execut=bin/dbns-fmg-fas makefile_dir=applications/dbns-fmg-fas BUILD_DIR=bu
 #
 # Make elasticity: block-coupled finite volume solver for linear elasticity:
 make execut=bin/elasticity makefile_dir=applications/blockCoupledElasticity BUILD_DIR=build-elasticity
+#
+# Make amr: adaptive mesh refinement (refinement tree, mesh cutter, Hessian based candidates):
+make execut=bin/amr makefile_dir=applications/amr BUILD_DIR=build-amr
