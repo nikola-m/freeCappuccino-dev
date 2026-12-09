@@ -32,12 +32,9 @@ subroutine bpres(p,istage)
 
   ! Locals:
   integer :: i, ijp, ijb, iface
-  ! integer :: ijn, iftwin, iper
+  integer :: ijn, iPer
   integer :: ib
   real(dp) :: xpb, ypb, zpb
-
-
-  ! iPer = 0
 
   if ( istage.eq.1 ) then
 
@@ -62,34 +59,32 @@ subroutine bpres(p,istage)
 
 
 
-      ! elseif (  bctype(ib) == 'periodic' ) then
-
-      !   iPer = iPer + 1
-
-      !   ! Faces trough periodic boundaries
-      !   do i=1,nfaces(ib)
-
-      !     iface = startFace(ib) + i
-      !     ijp = owner(iface)
-
-      !     iftwin = startFaceTwin(iPer) + i
-      !     ijn = owner(iftwin)
-
-      !     ! Index for the face value storage location for the periodic boundary face
-      !     ijb = iBndValueStart(ib) + i
-
-      !     p(ijb) = 0.5*(p(ijp)+p(ijn))
-
-      !     ! place where the value of the twin periodic face is stored...
-      !     ijb = numCells + ( startFaceTwin(iPer) - numInnerFaces ) + i
-
-      !     p(ijb) = 0.5*(p(ijp)+p(ijn))
-
-      !   end do 
-
-
-
       endif 
+
+    enddo
+
+    ! Periodic boundaries: the face value is the average of the two cells that share the face (this replaces the zero
+    ! gradient value set above, on the patch and on its twin).
+    iPer = 0
+
+    do ib=1,numBoundaries
+
+      if ( bctype(ib) /= 'periodic' ) cycle
+
+      iPer = iPer + 1
+
+      do i=1,nfaces(ib)
+
+        ijp = owner( startFace(ib) + i )
+        ijn = owner( startFaceTwin(iPer) + i )
+        ijb = iBndValueStart(ib) + i
+
+        p(ijb) = 0.5_dp*( p(ijp)+p(ijn) )
+
+        ! Storage of the twin face
+        p( numCells + ( startFaceTwin(iPer) - numInnerFaces ) + i ) = p(ijb)
+
+      end do
 
     enddo
 

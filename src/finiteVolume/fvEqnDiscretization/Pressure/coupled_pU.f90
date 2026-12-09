@@ -22,6 +22,18 @@ module coupled_pU
 !                 For a linear pressure field the flux reduces to rho (Uf.S).  (Vol/ap) uses the
 !                 un-relaxed ap, hence the converged solution does not depend on urfU.
 !
+!                 On non-orthogonal meshes (cpl_rcNonOrth, default T) the compact difference is taken between the points
+!                 P' and N' on the face normal, p_P' = p_P + grad p_P . (P'-P), which adds to the bracket the
+!                 higher-order terms  (grad p_N - (grad p)_f).(N'-N) - (grad p_P - (grad p)_f).(P'-P), lagged.
+!                 (The over-relaxed non-orthogonal part itself cancels analytically between the two flux terms.)
+!                 They vanish for a linear pressure field and on orthogonal meshes.  Non-orthogonality of the diffusion
+!                 terms is treated in calcuvw_assemble (implicit over-relaxed part + deferred correction).
+!
+!    Periodic boundaries are treated as inner faces: the face couples the two twin owner cells implicitly (momentum
+!                 and continuity, lambda = 1/2, translational periodicity).  With const_mflux = T the driving pressure
+!                 gradient is an additional unknown of the coupled system, fixed by the constraint <u> = magUbar
+!                 (bordered system: one more linear solve with the unit body force as right hand side).
+!
 !    Boundaries (implicit where possible):
 !      inlet     : prescribed mass flux flmass(iface), u from BC;  p_b = p_P (zero gradient)
 !      wall      : zero mass flux, p_b = p_P + grad p . d (linear extrapolation, explicit part lagged)
@@ -59,7 +71,7 @@ module coupled_pU
 !    The pressure level is fixed by the pressure boundary; only closed steady domains are pinned (cell pRefCell).
 !
 !  The momentum equations of the compressible form contain the explicit bulk-viscosity term -(2/3) mu div U (velocity.f90).
-!  Not supported (stops with a message): periodic boundaries, CN time stepping.  Turbulence is not coupled to the
+!  Not supported (stops with a message): CN time stepping.  Turbulence is not coupled to the
 !  compressible form of the equations (constant viscosity).
 !
   use types
@@ -98,9 +110,22 @@ module coupled_pU
 
   logical  :: cpl_rcInteriorOnly = .false. ! Deferred Rhie-Chow gradient term only on faces between cells without boundary faces
   logical, allocatable, save :: rcdrop(:)  ! inner faces without the deferred term
+  logical  :: cpl_rcNonOrth = .true.   ! Higher-order non-orthogonal (P',N') pressure gradient terms in Rhie-Chow
+
+  ! Faces which couple two cells: inner faces 1..numInnerFaces followed by the periodic face pairs, the same ordering
+  ! as in icell_jcell_csr_index / jcell_icell_csr_index.
+  integer, save :: ncf = 0
+  integer, allocatable, save :: icP(:), icN(:)       ! owner and neighbour (twin owner) cell
+  integer, allocatable, save :: icF(:), icT(:)       ! face index (owner side) and twin face index (0 for inner faces)
+  real(dp), allocatable, save :: clam(:)           ! interpolation factor
+  real(dp), allocatable, save :: cdv(:,:)          ! distance vector P -> N
+  real(dp), allocatable, save :: cDf(:)            ! |S|^2/(S.d)
+  real(dp), allocatable, save :: ctP(:,:), ctN(:,:) ! P'-P and N'-N  (tangential offsets of the cell centres)
+  logical, allocatable, save :: coupled_patch(:)   ! periodic patch or its twin - no boundary condition there
+  real(dp), allocatable, save :: ysol(:,:), yrhs(:,:) ! const_mflux: response to a unit driving pressure gradient
 
   public :: coupled, calc_coupled_pU
-  public :: cpl_rcInteriorOnly
+  public :: cpl_rcInteriorOnly, cpl_rcNonOrth
   public :: cpl_maxit, cpl_restart, cpl_tolRel, cpl_tolAbs, cpl_urfP, cpl_rebuild, cpl_contScale
   public :: cpl_rhoBlend, cpl_pseudoCFL, cpl_cflRamp, cpl_sutherland, cpl_Tref, cpl_Ssuth
   ! AMG parameters, re-exported so that read_input only needs this module
@@ -128,13 +153,9 @@ contains
 
 subroutine setup_coupled
   implicit none
-  integer :: ib
+  integer :: i, ib
   logical, allocatable :: bcell(:)
 
-  if ( numPeriodic > 0 ) then
-    write(*,'(a)') 'Fatal error: block-coupled p-U solver does not support periodic boundaries yet.'
-    stop
-  endif
   if ( cn ) then
     write(*,'(a)') 'Fatal error: block-coupled p-U solver supports only BDF1/2 or steady state (no Crank-Nicolson).'
     stop
@@ -154,34 +175,38 @@ subroutine setup_coupled
   enddo
 
   allocate( bval(4,4,nnz), rhsb(4,numCells), solb(4,numCells) )
-  allocate( Ef(numInnerFaces), Eb(numBoundaryFaces) )
+  call setup_coupled_faces
+  allocate( Ef(ncf), Eb(numBoundaryFaces) )
   Ef = 0.0_dp
   Eb = 0.0_dp
   pref_value = p(pRefCell)
 
   ! > This segment adds robustness for bad meshes like in real aneurism case,
   if ( cpl_rcInteriorOnly ) then
-    allocate( rcdrop(numInnerFaces) )
+    allocate( rcdrop(ncf) )
     rcdrop = .false.
 
     ! Robustness on tetrahedral meshes: the Gauss gradient of cells at the boundary (in particular with two boundary
     ! faces) may make the lagged wide-stencil term unstable. It is dropped on all faces of boundary cells.
     allocate( bcell(numCells) )
     bcell = .false.
-    do ib=numInnerFaces+1,numInnerFaces+numBoundaryFaces
-      bcell(owner(ib)) = .true.
+    do ib=1,numBoundaries
+      if ( coupled_patch(ib) ) cycle
+      do i=startFace(ib)+1,startFace(ib)+nfaces(ib)
+        bcell(owner(i)) = .true.
+      enddo
     enddo
 
-    do ib=1,numInnerFaces
-      rcdrop(ib) = bcell(owner(ib)) .or. bcell(neighbour(ib))
+    do i=1,ncf
+      rcdrop(i) = bcell(icP(i)) .or. bcell(icN(i))
     enddo
 
-    write(6,'(2x,a,i0,a,i0)') 'Rhie-Chow deferred term dropped on inner faces: ', count(rcdrop), ' of ', numInnerFaces
+    write(6,'(2x,a,i0,a,i0)') 'Rhie-Chow deferred term dropped on inner faces: ', count(rcdrop), ' of ', ncf
     deallocate( bcell )
   endif
 
   if ( compressible ) then
-    allocate( Vs(numInnerFaces), Edc(numInnerFaces), Vsb(numBoundaryFaces), wsum(numCells) )
+    allocate( Vs(ncf), Edc(ncf), Vsb(numBoundaryFaces), wsum(numCells) )
     Vs = 0.0_dp; Edc = 0.0_dp; Vsb = 0.0_dp; wsum = 0.0_dp
     if ( cpl_sutherland ) then; sutherland = .true.; mu_Tref = cpl_Tref; mu_S = cpl_Ssuth; endif
     call as_init
@@ -189,9 +214,102 @@ subroutine setup_coupled
     call initial_mass_fluxes
   endif
 
+  if ( const_mflux ) then
+    allocate( ysol(4,numCells), yrhs(4,numCells) )
+    ysol = 0.0_dp
+  endif
+
   first_call = .false.
 
 end subroutine
+
+
+subroutine setup_coupled_faces
+!
+!  Geometry of the faces which couple two cells (inner faces and periodic pairs).
+!
+  implicit none
+  integer :: i, ib, iper, ic, iface, iftw
+  real(dp) :: sx, sy, sz, are2, fx, fy, fz, tn
+
+  ncf = numInnerFaces + numPeriodic
+  allocate( icP(ncf), icN(ncf), icF(ncf), icT(ncf), clam(ncf), cdv(3,ncf), cDf(ncf), ctP(3,ncf), ctN(3,ncf) )
+  allocate( coupled_patch(numBoundaries) )
+
+  do ic=1,numInnerFaces
+    icP(ic) = owner(ic);  icN(ic) = neighbour(ic)
+    icF(ic) = ic;         icT(ic) = 0
+    clam(ic) = facint(ic)
+    cdv(1,ic) = xc(icN(ic))-xc(icP(ic))
+    cdv(2,ic) = yc(icN(ic))-yc(icP(ic))
+    cdv(3,ic) = zc(icN(ic))-zc(icP(ic))
+    cDf(ic) = Df(ic)
+  enddo
+
+  coupled_patch = .false.
+  ic = numInnerFaces
+  iper = 0
+  do ib=1,numBoundaries
+    if ( bctype(ib) /= 'periodic' ) cycle
+    iper = iper + 1
+    coupled_patch(ib) = .true.
+    where ( startFace(1:numBoundaries) == startFaceTwin(iper) .and. nfaces(1:numBoundaries) > 0 ) coupled_patch = .true.
+    do i=1,nfaces(ib)
+      iface = startFace(ib) + i
+      iftw  = startFaceTwin(iper) + i
+      ic = ic + 1
+      icP(ic) = owner(iface);  icN(ic) = owner(iftw)
+      icF(ic) = iface;         icT(ic) = iftw
+      clam(ic) = 0.5_dp
+      ! P -> face on this side, then twin face -> N on the other side
+      cdv(1,ic) = ( xf(iface)-xc(icP(ic)) ) + ( xc(icN(ic))-xf(iftw) )
+      cdv(2,ic) = ( yf(iface)-yc(icP(ic)) ) + ( yc(icN(ic))-yf(iftw) )
+      cdv(3,ic) = ( zf(iface)-zc(icP(ic)) ) + ( zc(icN(ic))-zf(iftw) )
+      sx = arx(iface); sy = ary(iface); sz = arz(iface)
+      cDf(ic) = ( sx*sx+sy*sy+sz*sz )/( sx*cdv(1,ic)+sy*cdv(2,ic)+sz*cdv(3,ic) )
+    enddo
+  enddo
+
+  ! Tangential offsets P' - P = (f-P) - ((f-P).n) n ,  N' - N  likewise (face centre of the twin side for N)
+  do ic=1,ncf
+    iface = icF(ic)
+    iftw = iface
+    if ( icT(ic) > 0 ) iftw = icT(ic)
+    sx = arx(iface); sy = ary(iface); sz = arz(iface)
+    are2 = sx*sx+sy*sy+sz*sz
+
+    fx = xf(iface)-xc(icP(ic)); fy = yf(iface)-yc(icP(ic)); fz = zf(iface)-zc(icP(ic))
+    tn = ( fx*sx+fy*sy+fz*sz )/are2
+    ctP(1,ic) = fx-tn*sx; ctP(2,ic) = fy-tn*sy; ctP(3,ic) = fz-tn*sz
+
+    fx = xf(iftw)-xc(icN(ic)); fy = yf(iftw)-yc(icN(ic)); fz = zf(iftw)-zc(icN(ic))
+    tn = ( fx*sx+fy*sy+fz*sz )/are2
+    ctN(1,ic) = fx-tn*sx; ctN(2,ic) = fy-tn*sy; ctN(3,ic) = fz-tn*sz
+  enddo
+
+end subroutine
+
+
+pure function rc_gradient_term( ic ) result( gdotd )
+!
+!  Lagged part of the Rhie-Chow pressure difference:  (grad p)_f . d  minus the higher-order non-orthogonal terms.
+!
+  implicit none
+  integer, intent(in) :: ic
+  real(dp) :: gdotd
+  real(dp) :: gf(3)
+
+  gf = clam(ic)*dPdxi(1:3,icN(ic)) + (1.0_dp-clam(ic))*dPdxi(1:3,icP(ic))
+  gdotd = dot_product( gf, cdv(:,ic) )
+
+  if ( cpl_rcNonOrth ) gdotd = gdotd - dot_product( dPdxi(1:3,icN(ic))-gf, ctN(:,ic) ) &
+                                     + dot_product( dPdxi(1:3,icP(ic))-gf, ctP(:,ic) )
+
+  if ( cpl_rcInteriorOnly ) then
+    if ( rcdrop(ic) ) gdotd = 0.0_dp
+  endif
+
+end function
 
 
 subroutine scale_outlet_flux
@@ -248,10 +366,11 @@ subroutine calc_coupled_pU
 !
   implicit none
 
-  integer :: i, k, ijp, ijn, ib, iface, ijb, inp, kd, k1, k2, its
+  integer :: i, k, ijp, ijn, ib, iface, ijb, inp, kd, k1, k2, its, itsy
   real(dp) :: dgu, dgv, dgw, sumoff
   real(dp) :: lam, dene, Dpu, cap, capb, are2, dpbx, sdb
   real(dp) :: sx, sy, sz, dx, dy, dz, gdotd, extrap
+  real(dp) :: ubar, ybar, dG, vtot, res0y, resfy
   real(dp) :: res0, resf, r4(4), rsum(4)
   real(dp) :: ui, vi, wi
   real(dp) :: capv, Evv, rhou, Cu, rhoc, Mf2, beta, Cc, rb, Cb, vnb, dp_new, cf2, dtau, cflnow
@@ -318,13 +437,13 @@ subroutine calc_coupled_pU
   ! 2. Inner faces: implicit pressure gradient in momentum, Rhie-Chow mass flux in continuity
   !
   if ( compressible ) wsum = 0.0_dp
-  do i=1,numInnerFaces
+  do i=1,ncf                           ! inner faces and periodic face pairs
 
-    ijp = owner(i)
-    ijn = neighbour(i)
-    lam = facint(i)
+    ijp = icP(i)
+    ijn = icN(i)
+    lam = clam(i)
 
-    sx = arx(i); sy = ary(i); sz = arz(i)
+    sx = arx(icF(i)); sy = ary(icF(i)); sz = arz(icF(i))
 
     k1 = icell_jcell_csr_index(i)    ! (P,N)
     k2 = jcell_icell_csr_index(i)    ! (N,P)
@@ -349,24 +468,17 @@ subroutine calc_coupled_pU
     ! --- Continuity
     Dpu  = lam*vol(ijn)*apu(ijn) + (1.0_dp-lam)*vol(ijp)*apu(ijp)
 
-    dx = xc(ijn)-xc(ijp)
-    dy = yc(ijn)-yc(ijp)
-    dz = zc(ijn)-zc(ijp)
-
-    ! Interpolated pressure gradient projected on the cell-centre distance vector
-    gdotd = (lam*dPdxi(1,ijn)+(1.0_dp-lam)*dPdxi(1,ijp))*dx + &
-            (lam*dPdxi(2,ijn)+(1.0_dp-lam)*dPdxi(2,ijp))*dy + &
-            (lam*dPdxi(3,ijn)+(1.0_dp-lam)*dPdxi(3,ijp))*dz
+    ! Interpolated pressure gradient projected on the cell-centre distance vector (+ non-orthogonal terms)
+    gdotd = rc_gradient_term( i )
 
     if ( .not. compressible ) then
       dene = den(ijp)*(1.0_dp-lam) + den(ijn)*lam
-      cap  = -dene*Dpu*Df(i)                 ! < 0
+      cap  = -dene*Dpu*cDf(i)                ! < 0
     else
       !
       ! All speeds: upwind density, Newton linearisation of rho_up * Vn, deferred central density correction
       !
-      capv = -Dpu*Df(i)                                        ! volume flux coefficient of (p_N - p_P), < 0
-      if ( cpl_rcInteriorOnly .and. rcdrop(i) ) gdotd = 0.0_dp ! Annihilate the gdotd term
+      capv = -Dpu*cDf(i)                                       ! volume flux coefficient of (p_N - p_P), < 0
       Evv  = -capv*gdotd                                       ! deferred part of the volume flux
 
       ui = u(ijp) + lam*(u(ijn)-u(ijp))
@@ -394,8 +506,6 @@ subroutine calc_coupled_pU
       dene = rhou
       cap  = rhou*capv                       ! < 0
     endif
-
-    if ( cpl_rcInteriorOnly .and. rcdrop(i) ) gdotd = 0.0_dp ! Annihilate the gdotd term
 
     Ef(i) = -cap*gdotd                       ! explicit (deferred) part of the face flux
 
@@ -442,6 +552,8 @@ subroutine calc_coupled_pU
   Eb = 0.0_dp
 
   do ib=1,numBoundaries
+
+    if ( coupled_patch(ib) ) cycle      ! periodic faces were treated together with the inner faces
 
     do i=1,nfaces(ib)
 
@@ -633,6 +745,23 @@ subroutine calc_coupled_pU
   call amg_setup( amg, numCells, ia, ja, bval, rebuild )
   call amg_fgmres( amg, solb, rhsb, cpl_tolRel, cpl_tolAbs, cpl_maxit, cpl_restart, res0, resf, its )
 
+  !
+  ! Constant mass flow rate: the driving pressure gradient G is an unknown of the coupled system, with the constraint
+  ! <u> = magUbar. Solve A y = (unit body force) and take  x + dG y. Continuity holds for any dG.
+  !
+  if ( const_mflux ) then
+    yrhs = 0.0_dp
+    yrhs(1,1:numCells) = vol(1:numCells)
+    call amg_fgmres( amg, ysol, yrhs, cpl_tolRel, cpl_tolAbs, cpl_maxit, cpl_restart, res0y, resfy, itsy )
+    vtot = sum( vol(1:numCells) )
+    ubar = sum( solb(1,1:numCells)*vol(1:numCells) )/vtot
+    ybar = sum( ysol(1,1:numCells)*vol(1:numCells) )/vtot
+    dG = ( magUbar - ubar )/ybar
+    solb = solb + dG*ysol
+    gradPcmf = gradPcmf + dG
+    write(6,'(2(a,es13.6))') "  Uncorrected Ubar = ",ubar," pressure gradient = ",gradPcmf
+  endif
+
   write(*,'(2x,a,i0,a,es9.2,a,es9.2)') 'Coupled p-U: FGMRES(AMG) iterations = ', its, &
         ', initial residual = ', res0, ', final residual = ', resf
   write(6,'(2x,a,i0,a,es9.2,a,es9.2)') 'Coupled p-U: FGMRES(AMG) iterations = ', its, &
@@ -654,11 +783,13 @@ subroutine calc_coupled_pU
   !
   ! 8. Mass fluxes consistent with the solved continuity equation
   !
-  do i=1,numInnerFaces
+  do i=1,ncf
 
-    ijp = owner(i)
-    ijn = neighbour(i)
-    lam = facint(i)
+    ijp = icP(i)
+    ijn = icN(i)
+    lam = clam(i)
+    iface = icF(i)
+    sx = arx(iface); sy = ary(iface); sz = arz(iface)
 
     Dpu  = lam*vol(ijn)*apu(ijn) + (1.0_dp-lam)*vol(ijp)*apu(ijp)
 
@@ -669,9 +800,9 @@ subroutine calc_coupled_pU
     if ( .not. compressible ) then
 
       dene = den(ijp)*(1.0_dp-lam) + den(ijn)*lam
-      cap  = -dene*Dpu*Df(i)
+      cap  = -dene*Dpu*cDf(i)
 
-      flmass(i) = dene*( ui*arx(i) + vi*ary(i) + wi*arz(i) ) + cap*( p(ijn)-p(ijp) ) + Ef(i)
+      flmass(iface) = dene*( ui*sx + vi*sy + wi*sz ) + cap*( p(ijn)-p(ijp) ) + Ef(i)
 
     else
 
@@ -681,16 +812,20 @@ subroutine calc_coupled_pU
       else
         rhou = den(ijn);  Cu = 1.0_dp/(Rair*T(ijn)+small);  dp_new = p(ijn)
       endif
-      cap  = -rhou*Dpu*Df(i)
+      cap  = -rhou*Dpu*cDf(i)
 
-      flmass(i) = rhou*( ui*arx(i) + vi*ary(i) + wi*arz(i) ) + cap*( p(ijn)-p(ijp) ) + Ef(i) &
-                + Vs(i)*( Cu*dp_new - rhou ) + Edc(i)
+      flmass(iface) = rhou*( ui*sx + vi*sy + wi*sz ) + cap*( p(ijn)-p(ijp) ) + Ef(i) &
+                    + Vs(i)*( Cu*dp_new - rhou ) + Edc(i)
 
     endif
+
+    if ( icT(i) > 0 ) flmass(icT(i)) = flmass(iface)
 
   enddo
 
   do ib=1,numBoundaries
+
+    if ( coupled_patch(ib) ) cycle
 
     if ( compressible .and. bckind(ib) /= BCK_DEFAULT ) then
 
@@ -768,15 +903,17 @@ subroutine initial_mass_fluxes
   integer :: i, ib, ijp, ijn, ijb, iface
   real(dp) :: lam, ui, vi, wi
 
-  do i=1,numInnerFaces
-    ijp = owner(i); ijn = neighbour(i); lam = facint(i)
+  do i=1,ncf
+    ijp = icP(i); ijn = icN(i); lam = clam(i); iface = icF(i)
     ui = u(ijp) + lam*(u(ijn)-u(ijp))
     vi = v(ijp) + lam*(v(ijn)-v(ijp))
     wi = w(ijp) + lam*(w(ijn)-w(ijp))
-    flmass(i) = ( den(ijp)*(1.0_dp-lam)+den(ijn)*lam )*( ui*arx(i) + vi*ary(i) + wi*arz(i) )
+    flmass(iface) = ( den(ijp)*(1.0_dp-lam)+den(ijn)*lam )*( ui*arx(iface) + vi*ary(iface) + wi*arz(iface) )
+    if ( icT(i) > 0 ) flmass(icT(i)) = flmass(iface)
   enddo
 
   do ib=1,numBoundaries
+    if ( coupled_patch(ib) ) cycle
     do i=1,nfaces(ib)
       iface = startFace(ib) + i
       ijp = owner(iface)

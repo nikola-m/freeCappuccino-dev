@@ -33,13 +33,13 @@ subroutine asm_stress_terms
 !
 !***********************************************************************
   use types
-  use geometry, only: numInnerFaces,numBoundaries,bctype,nfaces,startFace,facint,arx,ary,arz,owner,neighbour
+  use geometry, only: numInnerFaces,numBoundaries,bctype,nfaces,startFace,startFaceTwin,facint,arx,ary,arz,owner,neighbour
   use sparse_matrix, only: su,sv,sw
   use variables, only: den,te,aij
 
   implicit none
 
-  integer :: i, ib, iface, ijp, ijn
+  integer :: i, ib, iface, ijp, ijn, iPer
   real(dp) :: lam
   real(dp) :: exx, exy, exz, eyy, eyz, ezz
   real(dp) :: fx, fy, fz
@@ -87,6 +87,42 @@ subroutine asm_stress_terms
       su(ijp) = su(ijp) + exx*arx(iface) + exy*ary(iface) + exz*arz(iface)
       sv(ijp) = sv(ijp) + exy*arx(iface) + eyy*ary(iface) + eyz*arz(iface)
       sw(ijp) = sw(ijp) + exz*arx(iface) + eyz*ary(iface) + ezz*arz(iface)
+    enddo
+
+  enddo
+
+  ! Periodic faces are inner faces that connect the two ends of the domain.
+  iPer = 0
+
+  do ib=1,numBoundaries
+
+    if ( bctype(ib) /= 'periodic' ) cycle
+
+    iPer = iPer + 1
+
+    do i=1,nfaces(ib)
+      iface = startFace(ib) + i
+      ijp = owner(iface)
+      ijn = owner(startFaceTwin(iPer) + i)
+
+      exx = -0.5_dp*( den(ijp)*te(ijp)*aij(1,ijp) + den(ijn)*te(ijn)*aij(1,ijn) )
+      exy = -0.5_dp*( den(ijp)*te(ijp)*aij(2,ijp) + den(ijn)*te(ijn)*aij(2,ijn) )
+      exz = -0.5_dp*( den(ijp)*te(ijp)*aij(3,ijp) + den(ijn)*te(ijn)*aij(3,ijn) )
+      eyy = -0.5_dp*( den(ijp)*te(ijp)*aij(4,ijp) + den(ijn)*te(ijn)*aij(4,ijn) )
+      eyz = -0.5_dp*( den(ijp)*te(ijp)*aij(5,ijp) + den(ijn)*te(ijn)*aij(5,ijn) )
+      ezz = -0.5_dp*( den(ijp)*te(ijp)*aij(6,ijp) + den(ijn)*te(ijn)*aij(6,ijn) )
+
+      fx = exx*arx(iface) + exy*ary(iface) + exz*arz(iface)
+      fy = exy*arx(iface) + eyy*ary(iface) + eyz*arz(iface)
+      fz = exz*arx(iface) + eyz*ary(iface) + ezz*arz(iface)
+
+      su(ijp) = su(ijp) + fx
+      sv(ijp) = sv(ijp) + fy
+      sw(ijp) = sw(ijp) + fz
+
+      su(ijn) = su(ijn) - fx
+      sv(ijn) = sv(ijn) - fy
+      sw(ijn) = sw(ijn) - fz
     enddo
 
   enddo

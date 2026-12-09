@@ -5,7 +5,7 @@ subroutine continuityErrors
 !
   use types
   use parameters, only: resor
-  use geometry, only: numInnerFaces, owner, neighbour, numBoundaries, bctype, nfaces, startFace
+  use geometry, only: numInnerFaces, owner, neighbour, numBoundaries, bctype, nfaces, startFace, startFaceTwin
   use sparse_matrix, only: su,apu
   use variables, only: flmass
   use fieldManipulation, only: volumeWeightedAverage
@@ -13,7 +13,7 @@ subroutine continuityErrors
 
   implicit none
 
-  integer :: i, ijp, ijn, ib, iface
+  integer :: i, ijp, ijn, ib, iface, iPer
   real(dp) :: sumLocalContErr, globalContErr
   real(dp), save :: cumulativeContErr = 0.0_dp
 
@@ -30,6 +30,8 @@ subroutine continuityErrors
 
 
   ! Boundary faces
+  iPer = 0
+
   do ib=1,numBoundaries
 
     if ( bctype(ib) == 'inlet' ) then
@@ -50,6 +52,20 @@ subroutine continuityErrors
         iface = startFace(ib) + i
         ijp = owner(iface)
         su(ijp)=su(ijp)-flmass(iface)
+
+      enddo
+
+    elseif ( bctype(ib) == 'periodic' ) then
+
+      iPer = iPer + 1
+
+      do i=1,nfaces(ib)
+
+        iface = startFace(ib) + i
+        ijp = owner(iface)
+        ijn = owner(startFaceTwin(iPer) + i)
+        su(ijp)=su(ijp)-flmass(iface)
+        su(ijn)=su(ijn)+flmass(iface)
 
       enddo
 

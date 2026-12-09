@@ -1858,13 +1858,10 @@ subroutine face_mapping
 !    that the 17th face of one periodic boundary region is not the match for the 17th
 !    face in its twin periodic boundary.
 !
-!    At the moment we find twin periodic faces based on criteria that the distance
-!    vecttor between real twins is minimized.
-!
-!    # NOTE: The concept used below is not universal!
-!    In a case when two mapped periodic boundaries are not made by translation,
-!    then an alternative has to be programmed.
-!    I will put this warning in some user's guide, when describing periodic BC.
+!    Translational periodicity is assumed: the translation vector is the difference between the mean face centres
+!    of the two boundaries, and the twin of a face is the one whose translated face centre is the closest. This also
+!    works when the periodic boundaries are not planes normal to the translation (sheared or wavy periodic surfaces).
+!    (Rotational periodicity is not supported.)
 !    
 !
 !  Licensing:
@@ -1889,9 +1886,10 @@ subroutine face_mapping
 !
   implicit none
 
-  integer :: i,ib,ijp,ijn,iface
+  integer :: i,ib,iface
   integer :: iPer, itemp, indx
   real(dp) :: dist,mindist
+  real(dp) :: tx,ty,tz
   real(dp), parameter :: tol = 1e-10
   integer, dimension(:), allocatable :: tmp,itmp
   real(dp), dimension(:), allocatable :: vtmp
@@ -1907,28 +1905,32 @@ subroutine face_mapping
 
       iPer = iPer + 1 ! found one pair of periodic boundaries, increase counter by one
 
+      ! Translation vector which maps the twin boundary onto this one
+      tx = 0.0_dp; ty = 0.0_dp; tz = 0.0_dp
+      do i=1,nfaces(ib)
+        iface = startFace(ib) + i
+        itemp = startFaceTwin(iPer) + i
+        tx = tx + ( xf(iface)-xf(itemp) )/nfaces(ib)
+        ty = ty + ( yf(iface)-yf(itemp) )/nfaces(ib)
+        tz = tz + ( zf(iface)-zf(itemp) )/nfaces(ib)
+      enddo
+
       ! Loop trough faces
       do i=1,nfaces(ib)
 
         iface = startFace(ib) + i
-        ijp = owner(iface)
 
         mindist = 1e+30
         indx = 0
 
         do itemp=1,nfaces(ib)   
 
-          ijn = owner( startFaceTwin(iPer) + itemp )
-
-          ! Maybe in the future in the 'boundary' file, on 'periodic' bctype line,
-          ! give vector, eg. '4.0d0, 0.0D0, 0.0D0' which translates that boundary
-          ! to it's periodic twin, and that's how we can map faces...
-          ! For now we use the concept of minimizing distance between periodic faces to find twins.
-          dist = abs(xf(iface)-xc(ijn)) + abs(yf(iface)-yc(ijn)) + abs(zf(iface)-zc(ijn))
+          indx = startFaceTwin(iPer) + itemp
+          dist = abs(xf(iface)-tx-xf(indx)) + abs(yf(iface)-ty-yf(indx)) + abs(zf(iface)-tz-zf(indx))
 
           if ( dist < mindist ) then
             mindist = dist
-            tmp(i)  = ijn
+            tmp(i)  = owner(indx)
             itmp(i) = itemp 
           endif
 
@@ -1991,7 +1993,7 @@ subroutine face_mapping
   enddo 
 
 
-  write(*,'(a)') '  **Mapped opposite faces at periodic boundaries-minimum distance criteria.'
+  write(*,'(a)') '  **Mapped opposite faces at periodic boundaries (translation + closest face centre).'
 
 
 end subroutine

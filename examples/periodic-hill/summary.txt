@@ -1,0 +1,11 @@
+model                      iterations  U residual  x_sep/h    x_reat/h   dp/dx    y+1 max  y+1 mean  cells y+<2.5 (min/med)  rms U   rms uv  rms k 
+LES                                                0.20-0.22  4.56-4.72                                                                            
+k_omega_sst                6017        3.5e-10     0.24       7.63       0.00812  0.15     0.05      7/15                    0.1177  0.0070  0.0217
+Spalart_Allmaras           6021        6.0e-11     0.23       7.75       0.00814  0.14     0.05      7/15                    0.1021  0.0063  nan   
+k_epsilon_zeta_f           30166       4.6e-10     0.28       6.72       0.00768  0.16     0.06      7/14                    0.1021  0.0069  0.0142
+easm_rumsey_gatski_komega  9631        1.9e-10     0.26       7.74       0.00827  0.16     0.06      7/16                    0.1289  0.0080  0.0252
+ebrsm                      12000       4.3e-09     0.26       5.37       0.00856  0.17     0.06      6/16                    0.1085  0.0065  0.0215
+k_epsilon_std_2lewt        7898        5.6e-10     0.26       7.59       0.00895  0.16     0.06      7/14                    0.0577  0.0056  0.0166
+k_epsilon_rlzb_2lewt       20000       4.1e-09     0.26       7.65       0.00805  0.15     0.06      7/15                    0.0826  0.0063  0.0209
+
+* The reattachment x_reat/h needs to be recalculated - these are overestimated and need to be corrected.

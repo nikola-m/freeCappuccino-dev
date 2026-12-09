@@ -174,6 +174,7 @@ subroutine facefluxsc_periodic(i, ijp, ijn, xf, yf, zf, arx, ary, arz, &
   real(dp) :: de
   real(dp) :: fxp,fxn
   real(dp) :: dfixi,dfiyi,dfizi
+  real(dp) :: dfp
 !----------------------------------------------------------------------
 
   ! > Geometry:
@@ -188,8 +189,10 @@ subroutine facefluxsc_periodic(i, ijp, ijn, xf, yf, zf, arx, ary, arz, &
   zpn = 2*( zf-zc(ijp) )
 
 
-  ! Difusion coefficient for linear system
-  de = dcoef * Df(i)
+  ! Difusion coefficient for linear system. Df is stored for inner faces only ('i' is the face number within the
+  ! periodic patch), compute it here.
+  dfp = (arx*arx+ary*ary+arz*arz)/(xpn*arx+ypn*ary+zpn*arz)
+  de = dcoef * dfp
 
   ! Convection fluxes - uds
   ce = min(fm,zero) 
@@ -214,9 +217,9 @@ subroutine facefluxsc_periodic(i, ijp, ijn, xf, yf, zf, arx, ary, arz, &
   dfizi = dfidxi(3,ijp)*fxp+dfidxi(3,ijn)*fxn
 
   ! Create non-orthogonal correction to gradient only
-  dfixi = dfixi*(arx-Df(i)*xpn)
-  dfiyi = dfiyi*(ary-Df(i)*ypn)
-  dfizi = dfizi*(arz-Df(i)*zpn)
+  dfixi = dfixi*(arx-dfp*xpn)
+  dfiyi = dfiyi*(ary-dfp*ypn)
+  dfizi = dfizi*(arz-dfp*zpn)
 
   fdfie = dcoef*( dfixi + dfiyi + dfizi )
 

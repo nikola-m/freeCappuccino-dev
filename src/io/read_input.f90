@@ -20,6 +20,7 @@ subroutine read_input_file
                               pamg_nu1, pamg_nu2, pamg_max_levels, pamg_restart, pamg_verbose
   use coupled_pU, only: coupled, cpl_maxit, cpl_restart, cpl_tolRel, cpl_tolAbs, cpl_urfP, cpl_rebuild, cpl_contScale, &
                         cpl_rcInteriorOnly, &
+                        cpl_rcNonOrth, &
                         cpl_rhoBlend, cpl_pseudoCFL, cpl_cflRamp, &
                         cpl_sutherland, cpl_Tref, cpl_Ssuth, &
                         amg_verbose, amg_smoother, amg_cycle, amg_theta, amg_coarse_size, amg_nu1, amg_nu2, amg_ccf
@@ -259,6 +260,7 @@ subroutine read_input_file
         cpl_rebuild, &        ! Rebuild AMG aggregates every cpl_rebuild outer iterations.
         cpl_contScale, &      ! Scaling of the continuity rows.
         cpl_rcInteriorOnly, & ! Drop the deferred Rhie-Chow term on faces of boundary cells (tetrahedral meshes).
+        cpl_rcNonOrth, &      ! Higher-order non-orthogonal (P',N') pressure gradient terms in Rhie-Chow (default T).
         cpl_rhoBlend, &       ! All speeds: weight of the deferred central density correction (0 = upwind density).
         cpl_pseudoCFL, &      ! All speeds: pseudo-time CFL in the continuity equation (0 = off).
         cpl_cflRamp, &        ! All speeds: iterations of the geometric ramp of the pseudo CFL from 1 to cpl_pseudoCFL.

@@ -553,8 +553,8 @@ subroutine add_bulk_viscous_term
 !        - 2/3 sum_f  mu_f (div U)_f  S_f
 !
 !    (div U)_f is the linearly interpolated cell-centre divergence, on boundary faces the divergence of the owner cell
-!    and the boundary viscosity are used. The term is explicit (lagged velocity gradients). Empty and periodic faces are
-!    skipped. Added to su, sv, sw.
+!    and the boundary viscosity are used. The term is explicit (lagged velocity gradients). Periodic face pairs are
+!    treated like inner faces, empty faces are skipped. Added to su, sv, sw.
 !
   use types
   use parameters
@@ -564,7 +564,7 @@ subroutine add_bulk_viscous_term
 
   implicit none
 
-  integer :: i, ib, ijp, ijn, ijb, iface
+  integer :: i, ib, ijp, ijn, ijb, iface, iftwin, iPer
   real(dp) :: lam, muf, divf, f
   real(dp), dimension(:), allocatable :: divU
 
@@ -585,6 +585,28 @@ subroutine add_bulk_viscous_term
     su(ijn) = su(ijn) - f*arx(i)
     sv(ijn) = sv(ijn) - f*ary(i)
     sw(ijn) = sw(ijn) - f*arz(i)
+  enddo
+
+  ! Periodic faces
+  iPer = 0
+  do ib=1,numBoundaries
+    if ( bctype(ib) /= 'periodic' ) cycle
+    iPer = iPer + 1
+    do i=1,nfaces(ib)
+      iface = startFace(ib) + i
+      iftwin = startFaceTwin(iPer) + i
+      ijp = owner(iface)
+      ijn = owner(iftwin)
+      muf  = 0.5_dp*( vis(ijp) + vis(ijn) )
+      divf = 0.5_dp*( divU(ijp) + divU(ijn) )
+      f = -twothirds*muf*divf
+      su(ijp) = su(ijp) + f*arx(iface)
+      sv(ijp) = sv(ijp) + f*ary(iface)
+      sw(ijp) = sw(ijp) + f*arz(iface)
+      su(ijn) = su(ijn) - f*arx(iface)
+      sv(ijn) = sv(ijn) - f*ary(iface)
+      sw(ijn) = sw(ijn) - f*arz(iface)
+    enddo
   enddo
 
   ! Boundary faces
@@ -1122,7 +1144,6 @@ subroutine facefluxuvw_periodic(ijp, ijn, xf, yf, zf, arx, ary, arz, flomass, ga
   real(dp), intent(inout) :: sup, svp, swp
 
   ! Local variables
-  real(dp) :: are,dpn
   real(dp) :: xpn,ypn,zpn
   real(dp) :: cp,ce
   real(dp) :: duxi,duyi,duzi,dvxi,dvyi,dvzi,dwxi,dwyi,dwzi
@@ -1144,12 +1165,6 @@ subroutine facefluxuvw_periodic(ijp, ijn, xf, yf, zf, arx, ary, arz, flomass, ga
   xpn = 2*( xf-xc(ijp) )
   ypn = 2*( yf-yc(ijp) )
   zpn = 2*( zf-zc(ijp) )
-
-  ! Distance from P to neighbor N
-  dpn=sqrt(xpn**2+ypn**2+zpn**2)     
-
-  ! cell face area
-  are=sqrt(arx**2+ary**2+arz**2)
 
 
   ! > Equation coefficients:
@@ -1197,9 +1212,10 @@ subroutine facefluxuvw_periodic(ijp, ijn, xf, yf, zf, arx, ary, arz, flomass, ga
   fdwe = game*( (duzi+dwxi)*arx + (dwyi+dvzi)*ary + (dwzi+dwzi)*arz )
 
   ! Implicit diffussion:
-  fdui = game*are/dpn*(duxi*xpn+duyi*ypn+duzi*zpn)
-  fdvi = game*are/dpn*(dvxi*xpn+dvyi*ypn+dvzi*zpn)
-  fdwi = game*are/dpn*(dwxi*xpn+dwyi*ypn+dwzi*zpn)
+  ! The deferred counterpart of the implicit part uses the same coefficient 'de' = game |S|^2/(S.d) (over-relaxed).
+  fdui = de*(duxi*xpn+duyi*ypn+duzi*zpn)
+  fdvi = de*(dvxi*xpn+dvyi*ypn+dvzi*zpn)
+  fdwi = de*(dwxi*xpn+dwyi*ypn+dwzi*zpn)
 
 
   ! > Explicit convection: 
@@ -1260,7 +1276,7 @@ subroutine updateVelocityAtBoundary
 !
 !     Local variables
 !
-  integer :: i,ijp,ijb,ib,iface,iper
+  integer :: i,ijp,ijn,ijb,ib,iface,iPer
   real(dp) :: Unmag,flowo, are2
 
   ! Update velocity components along outlet boundaries
@@ -1268,7 +1284,6 @@ subroutine updateVelocityAtBoundary
 
   flowo=0.0_dp
 
-  iper = 0
 
   do ib=1,numBoundaries
 
@@ -1307,36 +1322,37 @@ subroutine updateVelocityAtBoundary
 
       end do
 
-    ! elseif (  bctype(ib) == 'periodic' ) then
-
-    !   iPer = iPer + 1
-
-    !   ! Faces trough periodic boundaries, Taiwo first
-    !   do i=1,nfaces(ib)
-
-    !     iface = startFace(ib) + i
-    !     ijp = owner(iface)
-    !     ijb = iBndValueStart(ib) + i
-
-    !     iface = startFaceTwin(iPer) + i
-    !     ijn = owner(iface)
-
-    !     U(ijb) = half*( U(ijp)+U(ijn) )
-    !     V(ijb) = half*( U(ijp)+U(ijn) )
-    !     W(ijb) = half*( U(ijp)+U(ijn) )
-
-    !     ! Now find where is the twin in field array
-    !     ijbt = numCells + ( startFaceTwin(iPer) - numInnerFaces ) + i
-        
-    !     ! Twin takes the same values
-    !     U(ijbt) = U(ijb)
-    !     V(ijbt) = V(ijb)
-    !     W(ijbt) = W(ijb)
-
-    !   enddo
-
-
     endif 
+
+  enddo
+
+  ! Periodic boundaries: the face value is the average of the two cells that share the face. Done after the loop above
+  ! because the twin patch is of type 'empty' and has just received the owner values.
+  iPer = 0
+
+  do ib=1,numBoundaries
+
+    if ( bctype(ib) /= 'periodic' ) cycle
+
+    iPer = iPer + 1
+
+    do i=1,nfaces(ib)
+
+      ijp = owner( startFace(ib) + i )
+      ijn = owner( startFaceTwin(iPer) + i )
+      ijb = iBndValueStart(ib) + i
+
+      u(ijb) = half*( u(ijp)+u(ijn) )
+      v(ijb) = half*( v(ijp)+v(ijn) )
+      w(ijb) = half*( w(ijp)+w(ijn) )
+
+      ! Storage of the twin face
+      ijp = numCells + ( startFaceTwin(iPer) - numInnerFaces ) + i
+      u(ijp) = u(ijb)
+      v(ijp) = v(ijb)
+      w(ijp) = w(ijb)
+
+    enddo
 
   enddo
 

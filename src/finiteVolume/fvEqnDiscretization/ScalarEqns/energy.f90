@@ -453,8 +453,9 @@ subroutine assemble_energy_equation( formulation )
 
   integer, intent(in) :: formulation
 
-  integer :: i, k, ib, inp, ijp, ijn, ijb, iface
-  real(dp) :: lam, sx, sy, sz, dx, dy, dz, Dfb
+  integer :: i, k, l, ib, inp, ijp, ijn, ijb, iface, iftwin, iPer
+  integer, allocatable :: per_face(:), per_twin(:)     ! faces of the periodic pairs, in the order of the CSR indices
+  real(dp) :: lam, sx, sy, sz, dx, dy, dz, Dfb, Dff
   real(dp) :: m, apot, dpdt
   real(dp) :: gam_f, k_f, d_diff
   real(dp) :: phi_ho, phi_uds, deferred
@@ -556,27 +557,59 @@ subroutine assemble_energy_equation( formulation )
 
   enddo
 
-  !---------------------------------------------------------------------------
-  ! INNER FACES: convection + diffusion
-  !---------------------------------------------------------------------------
-  do i=1,numInnerFaces
+  ! Work of the driving force of a constant mass flow rate (periodic) simulation, total forms
+  if ( const_mflux .and. total_form ) then
+    su(1:numCells) = su(1:numCells) + gradPcmf*u(1:numCells)*vol(1:numCells)
+  endif
 
-    ijp = owner(i)
-    ijn = neighbour(i)
-    lam = facint(i)
+  !---------------------------------------------------------------------------
+  ! INNER FACES and PERIODIC FACE PAIRS: convection + diffusion
+  !---------------------------------------------------------------------------
+  allocate( per_face(numPeriodic), per_twin(numPeriodic) )
+  l = 0
+  iPer = 0
+  do ib=1,numBoundaries
+    if ( bctype(ib) /= 'periodic' ) cycle
+    iPer = iPer + 1
+    do i=1,nfaces(ib)
+      l = l + 1
+      per_face(l) = startFace(ib) + i
+      per_twin(l) = startFaceTwin(iPer) + i
+    enddo
+  enddo
 
-    sx = arx(i); sy = ary(i); sz = arz(i)
-    dx = xc(ijn)-xc(ijp); dy = yc(ijn)-yc(ijp); dz = zc(ijn)-zc(ijp)
+  do l=1,numInnerFaces+numPeriodic
+
+    if ( l <= numInnerFaces ) then
+      iface = l
+      ijp = owner(l)
+      ijn = neighbour(l)
+      lam = facint(l)
+      dx = xc(ijn)-xc(ijp); dy = yc(ijn)-yc(ijp); dz = zc(ijn)-zc(ijp)
+      Dff = Df(l)
+    else
+      iface  = per_face(l-numInnerFaces)
+      iftwin = per_twin(l-numInnerFaces)
+      ijp = owner(iface)
+      ijn = owner(iftwin)
+      lam = 0.5_dp
+      dx = ( xf(iface)-xc(ijp) ) + ( xc(ijn)-xf(iftwin) )
+      dy = ( yf(iface)-yc(ijp) ) + ( yc(ijn)-yf(iftwin) )
+      dz = ( zf(iface)-zc(ijp) ) + ( zc(ijn)-zf(iftwin) )
+      Dff = ( arx(iface)**2+ary(iface)**2+arz(iface)**2 )/( arx(iface)*dx+ary(iface)*dy+arz(iface)*dz )
+    endif
+
+    sx = arx(iface); sy = ary(iface); sz = arz(iface)
 
     !-------------------------------------------------------------------
     ! CONVECTION TERM: div(rho*U*E) or div(rho*U*(E + p/rho)), mass flux from the p-U solver
     !-------------------------------------------------------------------
-    m = flmass(i)
+    m = flmass(iface)
 
     ! IMPLICIT PART: first-order upwind (UDS)
-    k = icell_jcell_csr_index(i)
+    k = icell_jcell_csr_index(l)
     a(k) = a(k) + min( m, 0.0_dp )
-    k = jcell_icell_csr_index(i)
+    k = jcell_icell_csr_index(l)
     a(k) = a(k) - max( m, 0.0_dp )
 
     if ( conservativeEn ) then
@@ -595,7 +628,11 @@ subroutine assemble_energy_equation( formulation )
     endif
 
     if ( convection_scheme /= UDS ) then
-      phi_ho = compute_face_value_ho( ijp, ijn, i, m, convection_scheme, limiter_type )
+      if ( l <= numInnerFaces ) then
+        phi_ho = compute_face_value_ho( ijp, ijn, l, m, convection_scheme, limiter_type )
+      else
+        phi_ho = 0.5_dp*( Cv(ijp) + Cv(ijn) )      ! periodic faces: central
+      endif
       deferred = deferred + gdsEn*m*( phi_ho - phi_uds )
     endif
 
@@ -613,18 +650,18 @@ subroutine assemble_energy_equation( formulation )
     !-------------------------------------------------------------------
     k_f   = kth(ijp) + ( kth(ijn)-kth(ijp) )*lam
     gam_f = ( kth(ijp)/cxf(ijp) )*( 1.0_dp-lam ) + ( kth(ijn)/cxf(ijn) )*lam
-    d_diff = gam_f*Df(i)
+    d_diff = gam_f*Dff
 
-    k = icell_jcell_csr_index(i)
+    k = icell_jcell_csr_index(l)
     a(k) = a(k) - d_diff
-    k = jcell_icell_csr_index(i)
+    k = jcell_icell_csr_index(l)
     a(k) = a(k) - d_diff
 
     ! True heat flux into P through the face:  k [ Df (T_N - T_P) + grad T_f . (S - Df d) ]
-    true_flux = k_f*( Df(i)*( T(ijn)-T(ijp) ) &
-              + ( ( dTdxi(1,ijp)*(1.0_dp-lam)+dTdxi(1,ijn)*lam )*( sx - Df(i)*dx ) &
-                + ( dTdxi(2,ijp)*(1.0_dp-lam)+dTdxi(2,ijn)*lam )*( sy - Df(i)*dy ) &
-                + ( dTdxi(3,ijp)*(1.0_dp-lam)+dTdxi(3,ijn)*lam )*( sz - Df(i)*dz ) ) )
+    true_flux = k_f*( Dff*( T(ijn)-T(ijp) ) &
+              + ( ( dTdxi(1,ijp)*(1.0_dp-lam)+dTdxi(1,ijn)*lam )*( sx - Dff*dx ) &
+                + ( dTdxi(2,ijp)*(1.0_dp-lam)+dTdxi(2,ijn)*lam )*( sy - Dff*dy ) &
+                + ( dTdxi(3,ijp)*(1.0_dp-lam)+dTdxi(3,ijn)*lam )*( sz - Dff*dz ) ) )
 
     ! Implicit counterpart evaluated with lagged values
     impl_flux = d_diff*( E(ijn)-E(ijp) )
@@ -652,6 +689,8 @@ subroutine assemble_energy_equation( formulation )
     endif
 
   enddo
+
+  deallocate( per_face, per_twin )
 
   !---------------------------------------------------------------------------
   ! BOUNDARY FACES

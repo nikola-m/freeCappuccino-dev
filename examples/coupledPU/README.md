@@ -35,7 +35,17 @@ algebraic multigrid** working on the 4x4 blocks. Source files:
 | `pressure` | fixed boundary pressure `p(ijb)` goes to the right-hand side | Rhie-Chow flux between cell centre and face, boundary velocity `U_b = U_P − S (Vol/a)/(S·d)[p_b − p_P − ∇p·d]` |
 | `empty`    | handled as in the segregated solver | zero flux |
 
-Not supported yet (the code stops with a message): periodic boundaries, Crank-Nicolson time stepping, compressible flow.
+**Periodic boundaries** (translational) are coupled implicitly, like inner faces, in momentum and continuity. With
+`const_mflux = T` the driving pressure gradient is an extra unknown fixed by `<u> = magUbar` (one more linear solve per
+iteration with the same AMG). Turbulent runs started from scratch need a tight linear solve (`cpl_tolRel = 0.001`) or
+`urfU` near 0.5; with the default 0.05 the k equation blew up at start-up on the periodic hill with `urfU >= 0.7`.
+
+**Non-orthogonal meshes.** Diffusion: over-relaxed implicit part plus deferred correction (`calcuvw_assemble`; walls and
+symmetry planes use the normal distance). Rhie-Chow: the compact difference is taken between the points P' and N' on
+the face normal (`cpl_rcNonOrth = T`, default), adding `(∇p_N − ∇̄p)·(N'−N) − (∇p_P − ∇̄p)·(P'−P)` to the bracket. The term
+is zero for a linear pressure, on orthogonal meshes and where the face centre is midway between the cell centres.
+
+Not supported (the code stops with a message): Crank-Nicolson time stepping.
 Memory is about 16 doubles per matrix non-zero (block values) on top of the scalar CSR.
 
 ### Input (namelist `input_parameters`)
@@ -173,7 +183,7 @@ from the lagged cell state at the start of each outer iteration.
 ### Limitations
 
 Constant (or Sutherland) viscosity with constant Prandtl number, no turbulence modelling consistent with variable density, no ideal-gas mixtures;
-periodic boundaries and Crank-Nicolson are not supported. The kinds above are Picard-lagged (not Newton) except the Riemann kind; supersonic
+Crank-Nicolson is not supported. The kinds above are Picard-lagged (not Newton) except the Riemann kind; supersonic
 inflow of `riemann` fixes only `p`, `T` (not `U`) of the patch. Known behaviour:
 
 * A fixed-velocity/temperature inlet (`inlet`, `compinlet`) against a fixed-pressure outlet is only robust at low Mach number (the nozzle test

@@ -274,7 +274,7 @@ subroutine calculate_temperature
         ijn = owner(iftwin)              ! Owner cell of the twin periodic face
 
 
-        dcoef = viscos*prl + ( ( vis(ijp) + (vis(ijn)-vis(ijp))*facint(i) ) - viscos )*prtr
+        dcoef = viscos*prl + ( ( vis(ijp) + (vis(ijn)-vis(ijp))*half ) - viscos )*prtr
 
         ! face flux scalar but for periodic boundaries - it will be recognized by arguments
         call facefluxsc( i, ijp, ijn, &

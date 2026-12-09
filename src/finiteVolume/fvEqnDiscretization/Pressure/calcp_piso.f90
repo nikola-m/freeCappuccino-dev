@@ -122,6 +122,36 @@ subroutine calcp_piso
       sw(ijn) = sw(ijn) - h(k)*w(ijp)
 
     enddo
+
+    ! The cells on the two sides of a periodic boundary are neighbours too, their coefficients are stored after the
+    ! inner face ones. (Without these terms H(U) loses momentum at the periodic plane.)
+    iPer = 0
+    l = numInnerFaces
+    do ib=1,numBoundaries
+
+      if ( bctype(ib) /= 'periodic' ) cycle
+
+      iPer = iPer + 1
+
+      do i=1,nfaces(ib)
+
+        ijp = owner( startFace(ib) + i )
+        ijn = owner( startFaceTwin(iPer) + i )
+        l = l + 1
+
+        k = icell_jcell_csr_index(l)
+        su(ijp) = su(ijp) - h(k)*u(ijn)
+        sv(ijp) = sv(ijp) - h(k)*v(ijn)
+        sw(ijp) = sw(ijp) - h(k)*w(ijn)
+
+        k = jcell_icell_csr_index(l)
+        su(ijn) = su(ijn) - h(k)*u(ijp)
+        sv(ijn) = sv(ijn) - h(k)*v(ijp)
+        sw(ijn) = sw(ijn) - h(k)*w(ijp)
+
+      end do
+
+    end do
  
     ! HbyA
     u(1:numCells) = apu*su
@@ -263,7 +293,8 @@ subroutine calcp_piso
           ijn = owner(iftwin)
 
 
-          call facefluxmass2_periodic(i, ijp, ijn, xf(if), yf(if), zf(if), arx(if), ary(if), arz(if), half, cap, can, flmass(if))
+          ! Flux of H(U)/a_P only, as on inner faces - the pressure part is added after the pressure solution.
+          call facefluxmass_piso_periodic(ijp, ijn, xf(if), yf(if), zf(if), arx(if), ary(if), arz(if), cap, can, flmass(if))
 
 
           ! > Off-diagonal elements:

@@ -328,7 +328,7 @@ subroutine facefluxmass2_periodic(i, ijp, ijn, xf, yf, zf, arx, ary, arz, lambda
   real(dp) :: xpn,ypn,zpn,dene
   real(dp) :: ui,vi,wi
   real(dp) :: dpxi,dpyi,dpzi
-  real(dp) :: Kj
+  real(dp) :: Kj, dfp
 
 
   ! > Geometry:
@@ -348,7 +348,9 @@ subroutine facefluxmass2_periodic(i, ijp, ijn, xf, yf, zf, arx, ary, arz, lambda
   ! COEFFICIENTS OF PRESSURE-CORRECTION EQUATION
   Kj = vol(ijp)*apu(ijp)*fxp + vol(ijn)*apu(ijn)*fxn
 
-  cap = -dene*Kj*Df(i)
+  ! Df is stored for inner faces only ('i' is the face number within the periodic patch), compute it here.
+  dfp = (arx*arx+ary*ary+arz*arz)/(xpn*arx+ypn*ary+zpn*arz)
+  cap = -dene*Kj*dfp
   can = cap
 
 
@@ -380,6 +382,46 @@ subroutine facefluxmass2_periodic(i, ijp, ijn, xf, yf, zf, arx, ary, arz, lambda
   ! MASS FLUX via Rhie-Chow Interpolation
   fluxmass = dene*(ui*arx+vi*ary+wi*arz) + cap*(p(ijn)-p(ijp)-dpxi-dpyi-dpzi)
 
+
+end subroutine
+
+
+!***********************************************************************
+!
+subroutine facefluxmass_piso_periodic(ijp, ijn, xf, yf, zf, arx, ary, arz, cap, can, flmass)
+!
+!  PISO pressure equation: coefficient and H(U)/a_P mass flux for a periodic face. 'ijn' is the owner of the twin face.
+!
+!***********************************************************************
+!
+  use types
+  use geometry, only: xc,yc,zc,vol
+  use sparse_matrix, only: apu
+  use variables, only: den,U,V,W
+
+  implicit none
+
+  integer, intent(in) :: ijp, ijn
+  real(dp), intent(in) :: xf,yf,zf
+  real(dp), intent(in) :: arx, ary, arz
+  real(dp), intent(inout) :: cap, can
+  real(dp), intent(inout) :: flmass
+
+  real(dp) :: xpn,ypn,zpn,dene,Kj,dfp
+
+  ! Distance vector between cell centers (mirrored cells at the periodic plane)
+  xpn = 2*( xf-xc(ijp) )
+  ypn = 2*( yf-yc(ijp) )
+  zpn = 2*( zf-zc(ijp) )
+
+  dene = half*( den(ijp)+den(ijn) )
+  Kj = half*( vol(ijp)*apu(ijp) + vol(ijn)*apu(ijn) )
+  dfp = (arx*arx+ary*ary+arz*arz)/(xpn*arx+ypn*ary+zpn*arz)
+
+  cap = -dene*Kj*dfp
+  can = cap
+
+  flmass = dene*half*( (u(ijp)+u(ijn))*arx + (v(ijp)+v(ijn))*ary + (w(ijp)+w(ijn))*arz )
 
 end subroutine
 
@@ -647,7 +689,7 @@ subroutine fluxmc(ijp, ijn, xf, yf, zf, arx, ary, arz, lambda, fmcor)
 end subroutine
 
 
-SUBROUTINE FLUXMC2(IJP,IJN,SX,SY,SZ,FMC)
+SUBROUTINE FLUXMC2(IJP,IJN,SX,SY,SZ,FMC,DPN)
 !
 !  Purpose:
 !   This routine calculates mass flux correction in the
@@ -674,6 +716,7 @@ SUBROUTINE FLUXMC2(IJP,IJN,SX,SY,SZ,FMC)
   integer, intent(in) :: ijp, ijn
   real(dp), intent(in) :: sx, sy, sz
   real(dp), intent(out) :: fmc
+  real(dp), dimension(3), intent(in), optional :: dpn  ! distance P->N, given for periodic faces
   !
   ! Local variables
   !
@@ -685,6 +728,9 @@ SUBROUTINE FLUXMC2(IJP,IJN,SX,SY,SZ,FMC)
   XPN=XC(IJN)-XC(IJP)
   YPN=YC(IJN)-YC(IJP)
   ZPN=ZC(IJN)-ZC(IJP)
+  if ( present(dpn) ) then
+    XPN=dpn(1); YPN=dpn(2); ZPN=dpn(3)
+  endif
   S2=SX**2+SY**2+SZ**2
   DN=XPN*SX+YPN*SY+ZPN*SZ
   RAPR=-0.5*(APU(IJP)*DEN(IJP)+APU(IJN)*DEN(IJN))

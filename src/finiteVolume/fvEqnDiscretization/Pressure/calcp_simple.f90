@@ -460,6 +460,25 @@ subroutine calcp_simple
 
       enddo                                                              
 
+      ! Periodic faces
+      iPer = 0
+      do ib=1,numBoundaries
+        if ( bctype(ib) /= 'periodic' ) cycle
+        iPer = iPer + 1
+        do i=1,nfaces(ib)
+          iface = startFace(ib) + i
+          iftwin = startFaceTwin(iPer) + i
+          ijp = owner(iface)
+          ijn = owner(iftwin)
+          call fluxmc2( ijp, ijn, arx(iface), ary(iface), arz(iface), fmcor, &
+                        [ 2*(xf(iface)-xc(ijp)), 2*(yf(iface)-yc(ijp)), 2*(zf(iface)-zc(ijp)) ] )
+          flmass(iface) = flmass(iface)+fmcor
+          flmass(iftwin) = flmass(iface)
+          su(ijp) = su(ijp)-fmcor
+          su(ijn) = su(ijn)+fmcor
+        enddo
+      enddo
+
     endif                                                             
     !.........................................................................................................!
 

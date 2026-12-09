@@ -41,7 +41,9 @@ module simple_allspeeds
 !
 !    Boundaries:  inlet - fixed mass flux rho_b U_b.S (explicit);  outlet - zero gradient, m_b = rho_P U_P.S with p' coupling
 !    cvb = (U_P.S)+/(R T_P) on the diagonal (compressible) or global mass flow scaling (incompressible);  pressure - the same
-!    Rhie-Chow boundary flux and correction as in calcp_simple;  wall, symmetry - no flux.  Periodic boundaries are not supported.
+!    Rhie-Chow boundary flux and correction as in calcp_simple;  wall, symmetry - no flux;  periodic - the face couples the two
+!    twin owner cells like an inner face (facefluxmass2_periodic, lambda = 1/2, translational periodicity), including the
+!    density-pressure coupling and the non-orthogonal corrector.
 !
 !    Correction:  u = u* + sum_f(-p' S)/ap ,  p = p* + urfP p' ,  rho = p/(R T)  (T is updated by the energy equation afterwards).
 !
@@ -94,8 +96,8 @@ module simple_allspeeds
   ! Re-exported so that read_input only needs this module
   public :: pamg_theta, pamg_coarse_size, pamg_nu1, pamg_nu2, pamg_max_levels, pamg_restart, pamg_verbose, asimple_wallFunc
 
-  real(dp), allocatable, save :: capf(:)        ! cap  of inner faces
-  real(dp), allocatable, save :: cvP(:), cvN(:) ! convective density-pressure coefficients of inner faces
+  real(dp), allocatable, save :: capf(:)        ! cap  of inner faces and (numInnerFaces+1..) periodic face pairs
+  real(dp), allocatable, save :: cvP(:), cvN(:) ! convective density-pressure coefficients of the same faces
   real(dp), allocatable, save :: cvB(:)         ! same for boundary faces (outlet), indexed by iface-numInnerFaces
   real(dp), allocatable, save :: capB(:)        ! cap of pressure-type boundary faces with a compressible BC kind (< 0)
   logical, save :: bc_kinds = .false.           ! compressible BC kinds (cplbc_* namelist arrays) are present
@@ -134,10 +136,6 @@ end subroutine
 subroutine setup_simple_allspeeds
   implicit none
 
-  if ( numPeriodic > 0 ) then
-    write(*,'(a)') 'Fatal error: all-speeds SIMPLE does not support periodic boundaries.'
-    stop
-  endif
   if ( cn ) then
     write(*,'(a)') 'Fatal error: all-speeds SIMPLE supports BDF1/BDF2 or steady state, not Crank-Nicolson.'
     stop
@@ -147,7 +145,7 @@ subroutine setup_simple_allspeeds
     stop
   endif
 
-  allocate( capf(numInnerFaces), cvP(numInnerFaces), cvN(numInnerFaces) )
+  allocate( capf(numInnerFaces+numPeriodic), cvP(numInnerFaces+numPeriodic), cvN(numInnerFaces+numPeriodic) )
   allocate( cvB(max(numBoundaryFaces,1)), capB(max(numBoundaryFaces,1)), wsum(numCells) )
   capf = 0.0_dp;  cvP = 0.0_dp;  cvN = 0.0_dp;  cvB = 0.0_dp;  capB = 0.0_dp
 
@@ -185,9 +183,9 @@ subroutine calcp_allspeeds
 !
   implicit none
 
-  integer :: i, k, ib, iface, inp, ijp, ijn, ijb
+  integer :: i, k, l, ib, iface, iftwin, iPer, inp, ijp, ijn, ijb
   real(dp) :: ppref, cap, can, fmcor
-  real(dp) :: rhoc, rhoup, rhof, Vf, are, Tf, c2, Mf, beta, CP, CN, hP, tr, Vb, res0, res
+  real(dp) :: tr, Vb, res0, res
   integer :: its, npc
   real(dp) :: cfl
 
@@ -207,66 +205,29 @@ subroutine calcp_allspeeds
     ! Central-density Rhie-Chow flux and coefficient cap = -rho_c (Vol/ap)_f Df
     call facefluxmass2( i, ijp, ijn, arx(i), ary(i), arz(i), facint(i), cap, can, flmass(i) )
 
-    if ( compressible ) then
+    call add_face( i, ijp, ijn, facint(i), arx(i), ary(i), arz(i), cap, flmass(i) )
 
-      ! Volume flux, face density: Mach number blend of central and upwind values
-      rhoc = den(ijp)*(1.0_dp-facint(i)) + den(ijn)*facint(i)
-      Vf   = flmass(i)/rhoc
-      rhoup = den(ijp);  hP = 1.0_dp
-      if ( Vf < 0.0_dp ) then
-        rhoup = den(ijn);  hP = 0.0_dp
-      endif
+  end do
 
-      are = sqrt( arx(i)**2 + ary(i)**2 + arz(i)**2 )
-      Tf  = T(ijp)*(1.0_dp-facint(i)) + T(ijn)*facint(i)
-      c2  = speed_of_sound_sq( Tf )
-      Mf  = abs(Vf)/( are*sqrt(c2) + small )
-      beta = asimple_beta*max( 0.0_dp, 1.0_dp - Mf**2 )
-
-      rhof = beta*rhoc + (1.0_dp-beta)*rhoup
-
-      wsum(ijp) = wsum(ijp) + abs(Vf) + are*sqrt(c2)
-      wsum(ijn) = wsum(ijn) + abs(Vf) + are*sqrt(c2)
-
-      ! Flux and diffusion coefficient with the blended density
-      flmass(i) = rhof*Vf
-      cap = cap*rhof/rhoc
-      can = cap
-
-      ! Density-pressure coupling: rho' = p'/(R T)
-      CP = 1.0_dp/( Rair*T(ijp) + small )
-      CN = 1.0_dp/( Rair*T(ijn) + small )
-      cvP(i) = Vf*( beta*(1.0_dp-facint(i)) + (1.0_dp-beta)*hP )*CP
-      cvN(i) = Vf*( beta*facint(i)          + (1.0_dp-beta)*(1.0_dp-hP) )*CN
-
-    else
-      cvP(i) = 0.0_dp
-      cvN(i) = 0.0_dp
-    endif
-
-    capf(i) = cap
-
-    ! m' = cap (p'_N - p'_P) + cvP p'_P + cvN p'_N
-    ! (icell,jcell) matrix element:
-    k = icell_jcell_csr_index(i)
-    a(k) = cap + cvN(i)
-
-    ! (jcell,icell) matrix element:
-    k = jcell_icell_csr_index(i)
-    a(k) = cap - cvP(i)
-
-    ! (icell,icell) main diagonal element
-    k = diag(ijp)
-    a(k) = a(k) - cap + cvP(i)
-
-    ! (jcell,jcell) main diagonal element
-    k = diag(ijn)
-    a(k) = a(k) - cap - cvN(i)
-
-    ! > Sources:
-    su(ijp) = su(ijp) - flmass(i)
-    su(ijn) = su(ijn) + flmass(i)
-
+  !
+  ! > Periodic face pairs: the same treatment, l = numInnerFaces+1 ... numInnerFaces+numPeriodic
+  !
+  l = numInnerFaces
+  iPer = 0
+  do ib = 1, numBoundaries
+    if ( bctype(ib) /= 'periodic' ) cycle
+    iPer = iPer + 1
+    do i = 1, nfaces(ib)
+      iface = startFace(ib) + i
+      iftwin = startFaceTwin(iPer) + i
+      ijp = owner(iface)
+      ijn = owner(iftwin)
+      l = l + 1
+      call facefluxmass2_periodic( i, ijp, ijn, xf(iface), yf(iface), zf(iface), arx(iface), ary(iface), arz(iface), &
+                                   0.5_dp, cap, can, flmass(iface) )
+      call add_face( l, ijp, ijn, 0.5_dp, arx(iface), ary(iface), arz(iface), cap, flmass(iface) )
+      flmass(iftwin) = flmass(iface)
+    end do
   end do
 
 
@@ -409,6 +370,22 @@ subroutine calcp_allspeeds
       flmass(iface) = flmass(iface) + capf(iface)*( pp(ijn)-pp(ijp) ) + cvP(iface)*pp(ijp) + cvN(iface)*pp(ijn)
     enddo
 
+    l = numInnerFaces
+    iPer = 0
+    do ib = 1, numBoundaries
+      if ( bctype(ib) /= 'periodic' ) cycle
+      iPer = iPer + 1
+      do i = 1, nfaces(ib)
+        iface = startFace(ib) + i
+        iftwin = startFaceTwin(iPer) + i
+        ijp = owner(iface)
+        ijn = owner(iftwin)
+        l = l + 1
+        flmass(iface) = flmass(iface) + capf(l)*( pp(ijn)-pp(ijp) ) + cvP(l)*pp(ijp) + cvN(l)*pp(ijn)
+        flmass(iftwin) = flmass(iface)
+      enddo
+    enddo
+
     do ib = 1, numBoundaries
 
       if ( bctype(ib) == 'pressure' ) then
@@ -484,6 +461,23 @@ subroutine calcp_allspeeds
         su(ijp) = su(ijp) - fmcor
         su(ijn) = su(ijn) + fmcor
       enddo
+      iPer = 0
+      do ib = 1, numBoundaries
+        if ( bctype(ib) /= 'periodic' ) cycle
+        iPer = iPer + 1
+        do i = 1, nfaces(ib)
+          iface = startFace(ib) + i
+          iftwin = startFaceTwin(iPer) + i
+          ijp = owner(iface)
+          ijn = owner(iftwin)
+          call fluxmc2( ijp, ijn, arx(iface), ary(iface), arz(iface), fmcor, &
+                        [ 2*(xf(iface)-xc(ijp)), 2*(yf(iface)-yc(ijp)), 2*(zf(iface)-zc(ijp)) ] )
+          flmass(iface) = flmass(iface) + fmcor
+          flmass(iftwin) = flmass(iface)
+          su(ijp) = su(ijp) - fmcor
+          su(ijn) = su(ijn) + fmcor
+        enddo
+      enddo
     endif
 
   enddo
@@ -497,6 +491,81 @@ subroutine calcp_allspeeds
 
   ! Correct driving force for a constant mass flow rate simulation:
   if ( const_mflux ) call constant_mass_flow_forcing
+
+end subroutine
+
+
+subroutine add_face( l, ijp, ijn, lam, sx, sy, sz, cap, fm )
+!
+!  Contribution of a face between cells ijp and ijn (inner or periodic, matrix index l) to the p' equation.
+!  On input: central-density Rhie-Chow mass flux fm and coefficient cap; on output the values with the blended density.
+!
+  implicit none
+  integer, intent(in) :: l, ijp, ijn
+  real(dp), intent(in) :: lam, sx, sy, sz
+  real(dp), intent(inout) :: cap, fm
+
+  integer :: k
+  real(dp) :: rhoc, rhoup, rhof, Vf, are, Tf, c2, Mf, beta, CP, CN, hP
+
+  if ( compressible ) then
+
+    ! Volume flux, face density: Mach number blend of central and upwind values
+    rhoc = den(ijp)*(1.0_dp-lam) + den(ijn)*lam
+    Vf   = fm/rhoc
+    rhoup = den(ijp);  hP = 1.0_dp
+    if ( Vf < 0.0_dp ) then
+      rhoup = den(ijn);  hP = 0.0_dp
+    endif
+
+    are = sqrt( sx**2 + sy**2 + sz**2 )
+    Tf  = T(ijp)*(1.0_dp-lam) + T(ijn)*lam
+    c2  = speed_of_sound_sq( Tf )
+    Mf  = abs(Vf)/( are*sqrt(c2) + small )
+    beta = asimple_beta*max( 0.0_dp, 1.0_dp - Mf**2 )
+
+    rhof = beta*rhoc + (1.0_dp-beta)*rhoup
+
+    wsum(ijp) = wsum(ijp) + abs(Vf) + are*sqrt(c2)
+    wsum(ijn) = wsum(ijn) + abs(Vf) + are*sqrt(c2)
+
+    ! Flux and diffusion coefficient with the blended density
+    fm = rhof*Vf
+    cap = cap*rhof/rhoc
+
+    ! Density-pressure coupling: rho' = p'/(R T)
+    CP = 1.0_dp/( Rair*T(ijp) + small )
+    CN = 1.0_dp/( Rair*T(ijn) + small )
+    cvP(l) = Vf*( beta*(1.0_dp-lam) + (1.0_dp-beta)*hP )*CP
+    cvN(l) = Vf*( beta*lam          + (1.0_dp-beta)*(1.0_dp-hP) )*CN
+
+  else
+    cvP(l) = 0.0_dp
+    cvN(l) = 0.0_dp
+  endif
+
+  capf(l) = cap
+
+  ! m' = cap (p'_N - p'_P) + cvP p'_P + cvN p'_N
+  ! (icell,jcell) matrix element:
+  k = icell_jcell_csr_index(l)
+  a(k) = a(k) + cap + cvN(l)
+
+  ! (jcell,icell) matrix element:
+  k = jcell_icell_csr_index(l)
+  a(k) = a(k) + cap - cvP(l)
+
+  ! (icell,icell) main diagonal element
+  k = diag(ijp)
+  a(k) = a(k) - cap + cvP(l)
+
+  ! (jcell,jcell) main diagonal element
+  k = diag(ijn)
+  a(k) = a(k) - cap - cvN(l)
+
+  ! > Sources:
+  su(ijp) = su(ijp) - fm
+  su(ijn) = su(ijn) + fm
 
 end subroutine
 

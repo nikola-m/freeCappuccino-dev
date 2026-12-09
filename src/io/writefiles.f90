@@ -46,6 +46,7 @@ subroutine writefiles
   integer :: output_unit, mesh_file
 
   real(dp), dimension(:), allocatable :: uN,vN, wN
+  character( len = 2 ), dimension(6), parameter :: aname = (/ 'xx','xy','xz','yy','yz','zz' /)
 
  
  ! Write in a char variable current timestep number and create a folder with this name
@@ -177,6 +178,18 @@ subroutine writefiles
   if( solveEpsilon ) call vtu_write_XML_scalar_field ( output_unit, 'epsilon', ed )
 
   if( solveOmega ) call vtu_write_XML_scalar_field ( output_unit, 'omega', ed )
+
+  ! Non-Boussinesq models: excess anisotropy, needed to recover the Reynolds stresses,
+  ! <u_i u_j> = 2/3 k delta_ij - 2 nu_t S_ij + k a_ij
+  if( lasm ) then
+    allocate( uN(numTotal) )
+    do i=1,6
+      uN = 0.0_dp
+      uN(1:numCells) = aij(i,1:numCells)
+      call vtu_write_XML_scalar_field ( output_unit, 'a_'//aname(i), uN )
+    enddo
+    deallocate( uN )
+  endif
 
   if( calcT ) call vtu_write_XML_scalar_field ( output_unit, 'Temp', t )
 
