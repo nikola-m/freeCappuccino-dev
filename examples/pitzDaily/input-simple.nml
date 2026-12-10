@@ -1,13 +1,13 @@
 &input_parameters
               title = 'Pitz-Daily backwad facing step'       ! Descriptive name of the case which will be written in monitor file.                      
-        mesh_format = 'foamMesh'                     ! Mesh format 'nativeMesh' for native polyMesh format or 'foamMesh' for OpenFOAM polyMesh.
+        mesh_format = 'nativeMesh'                     ! Mesh format 'nativeMesh' for native polyMesh format or 'foamMesh' for OpenFOAM polyMesh.
               lread = F                                ! Read restart file - continue simulation from saved state?  True/False.
               ltest = F                                ! Verbosity for linear solver convergence (for troubleshooting) True/False. 
         !
         ! Approximation details for velocity field.
         !
               calcU = T             ! Activate Velocity field caculation? True/False.
-               urfU = 0.5 0.5 0.5   ! Under-relaxation factor for momentum eq
+               urfU = 0.7 0.7 0.7   ! Under-relaxation factor for momentum eq
                gdsU = 1.0           ! gamma-deferred correction parameter for velocity
            cSchemeU = 'muscl'         ! Convection scheme for momentun eq
            dSchemeU = 'skewness'    ! Difussion scheme for momentum eq
@@ -16,7 +16,7 @@
            maxiterU = 10            ! Max no of iterations for linear U-V-W equations
             tolAbsU = 1e-13         ! Absolute tolerance level for residual for linear U-V-W equations
             tolRelU = 0.01          ! Relative tolerance level for residual for linear U-V-W equations
-            pscheme = 'weighted'      ! pressure interpolation scheme 
+            pscheme = 'linear'      ! pressure interpolation scheme 
         !
         ! Approximation details for pressure/pressure correction.
         !
@@ -29,7 +29,7 @@
         !
         ! Physical model: Viscous flows - Laminar/Turbulent, Activation and model details.
         !
-          TurbModel = 'k_epsilon_rlzb'         ! Turbulence model - defined by string code.    
+          TurbModel = 'k_omega_sst'         ! Turbulence model - defined by string code.    
         !
         ! Definition of physical properties of fluid.
         !      
@@ -52,7 +52,6 @@
            lstsq_qr = F           !@ |Least square gradients based on thin QR decomposition, or...
            lstsq_dm = F           !@ |Distance-square weighted version of Least-Square Gradient, or...
               gauss = T           !@ |Cell based Gauss gradient with simple linear interpolation.
-              nigrad = 1
             limiter = 'Venkatakrishnan'     ! Gradient limiter - default for all gradients
         !
         ! Solution method: pressure-velocity coupling

@@ -1,6 +1,6 @@
 &input_parameters
               title = 'Pitz-Daily backwad facing step'       ! Descriptive name of the case which will be written in monitor file.                      
-        mesh_format = 'foamMesh'                     ! Mesh format 'nativeMesh' for native polyMesh format or 'foamMesh' for OpenFOAM polyMesh.
+        mesh_format = 'nativeMesh'                     ! Mesh format 'nativeMesh' for native polyMesh format or 'foamMesh' for OpenFOAM polyMesh.
               lread = F                                ! Read restart file - continue simulation from saved state?  True/False.
               ltest = F                                ! Verbosity for linear solver convergence (for troubleshooting) True/False. 
         !
@@ -52,7 +52,6 @@
            lstsq_qr = T           !@ |Least square gradients based on thin QR decomposition, or...
            lstsq_dm = F           !@ |Distance-square weighted version of Least-Square Gradient, or...
               gauss = F           !@ |Cell based Gauss gradient with simple linear interpolation.
-              nigrad = 1
             limiter = 'Venkatakrishnan'     ! Gradient limiter - default for all gradients
         !
         ! Solution method: pressure-velocity coupling
