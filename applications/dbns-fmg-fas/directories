@@ -6,3 +6,4 @@ src/finiteVolume/interpolation
 src/finiteVolume/fvExplicit
 src/finiteVolume/initialization
 src/io
+src/mpi

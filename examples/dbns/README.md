@@ -52,6 +52,27 @@ values, ASCII), `monitor_dbns`, and with sampling `sample_<patch>.dat`.
 The case generators write hexahedral meshes with `examples/dbns/common/hexmesh.py` (no external mesher needed);
 any native-format freeCappuccino mesh works.
 
+**Parallel runs (`dbns-fmg-fas-mpi`).** `./Allmake` builds the MPI version from the same sources (`FC=mpif90
+FPPFLAGS=-DUSE_MPI`) and the decomposition tool. In the case directory: `<repo>/bin/decomposeMesh N` (METIS graph
+partitioning when built with METIS, otherwise recursive inertial bisection) writes `processor0..N-1/`, then
+`mpirun -np N <repo>/bin/dbns-fmg-fas-mpi dbns.nml`. Checked against the serial binary (2 cores):
+
+| case | processes | result | steps / cycles | speed-up |
+|------|-----------|--------|----------------|----------|
+| Sod, Roe / HLLC / AUSM+ (200 cells) | 3 | max difference 1-3e-16 | 176 = 176 | - |
+| annular channel 1B (24 k cells, Venkatakrishnan) | 2 | rel. difference <= 5e-9, same wall Mach curves | 1298 = 1298 | 1.67 |
+| cavity 32x32, single grid | 2 | rel. difference 1e-9 | 6142 = 6142 | 1.8 |
+| cavity 32x32, FAS V, 4 levels | 2 / 4 | same Ghia errors, rel. difference <= 3e-7 | 217 / 219 vs 199 | - |
+| laminar flat plate, W line smoother, 4 levels | 2 | rel. difference <= 4e-6 (tolerance 1e-6) | 349 vs 269 | - |
+| M 7.2 plate (swbliCylinder --plate2d), SST, single grid | 2 | rel. difference 1e-13 after 200 steps | - | 1.85 |
+| same, SST + 3-level FAS (first-order start) | 2 | converged | 450 vs 457 | 1.9 |
+| Sod restart at t = 0.1 | 3 | bit-identical to the uninterrupted run | - | - |
+
+With multigrid the agglomerates and the lines of the line smoother end at process boundaries, so the cycles are not the same as
+in the serial run. On the plate the 2-process runs need 30-40 % more cycles (METIS 349, `rcb`/`rib` 378, which cut no lines at
+all): the cost comes from the coarse levels being split at the process boundary (no coarse correction across it), not from the
+lines; on the cavity the increase is 10 %.
+
 ## Case 1: Sod shock tube (`sodShockTube/`)
 1 x 0.01 x 0.01 tube, 200 x 1 x 1 cells, left/right `farfield`, sides `empty`. R = 1, (den, u, p) = (1, 0, 1) | (0.125, 0, 0.1),
 t = 0.2, MUSCL + Barth-Jespersen, Gauss gradients, SSP-RK3, CFL 0.5. `mksod.py` writes one namelist per flux.

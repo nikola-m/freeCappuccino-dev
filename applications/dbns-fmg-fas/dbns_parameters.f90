@@ -13,6 +13,7 @@ module dbns_parameters
 !
 use types
 use parameters, only: mesh_format
+use mpi_module, only: case_dir
 
 implicit none
 
@@ -198,7 +199,12 @@ subroutine read_dbns_input
   mesh_format = 'nativeMesh'
 
   call get_unit( input_unit )
-  open( unit=input_unit, file=trim(input_file), status='old', action='read', iostat=ios )
+  ! parallel run: the processes work in processorN/, the input file is in the case directory
+  if ( input_file(1:1) == '/' ) then
+    open( unit=input_unit, file=trim(input_file), status='old', action='read', iostat=ios )
+  else
+    open( unit=input_unit, file=trim(case_dir)//trim(input_file), status='old', action='read', iostat=ios )
+  endif
   if ( ios /= 0 ) then
     write(*,'(a)') '  dbns: cannot open input file '//trim(input_file)
     stop

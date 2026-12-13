@@ -1,36 +1,22 @@
 !
 !***********************************************************************
 !
-  subroutine global_max(phi) 
+  subroutine global_max(phi)
 !
 !***********************************************************************
 !
-!   Estimates global maximum value of phi among all processes.
-!   Every process creates it own maximum end stores it phi.
-!   Than it all gets gathered and summed and sent back to each process.                       
+!   Global maximum of phi over all processes (all processes get the
+!   result). Serial: phi unchanged.
 !
 !***********************************************************************
 !
   use types
-  use mpi
-  
+  use mpi_module, only: par_max
+
   implicit none
 
+  real(dp), intent(inout) :: phi
 
-  real(dp) :: phi
-
-  real(dp) :: phimax
-  integer :: ierr
-
-  call mpi_allreduce      &               
-   (phi,                  & ! send buffer
-    phimax,               & ! recv buffer 
-    1,                    & ! length     
-    mpi_double_precision, & ! datatype  
-    mpi_max,              & ! operation 
-    mpi_comm_world,       & ! communicator            
-    ierr) 
-
-  phi = phimax
+  phi = par_max( phi )
 
   end subroutine global_max

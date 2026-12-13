@@ -11,6 +11,9 @@
 #    restart check (explicit Sod, continued at t = 0.1, must be bitwise identical)
 # 5. If bin/dbns-fmg-fas exists next to the dbns binary: the cavity with single grid, FAS V and W cycles
 #    (the NACA 0012 and flat-plate cases of lowMach/ are not included: about 1.5 h and 7 min)
+# 6. If bin/dbns-fmg-fas-mpi and bin/decomposeMesh exist: MPI runs (domain decomposition) - Sod (Roe) on 3 processes
+#    against the serial run of 1. (same to round-off), the cavity with FAS V cycles on 2 processes against Ghia.
+#    MPI launcher: $MPIRUN (default 'mpirun'; e.g. MPIRUN="mpirun --oversubscribe" on a machine with fewer cores)
 # Python 3 with numpy and matplotlib is needed for the case generators and the post-processing.
 set -e
 BIN=$(realpath "${1:-$(dirname "$0")/../../bin/dbns}")   # absolute: the cases run in WORK
@@ -63,7 +66,27 @@ if [ -x "$MGBIN" ]; then
     sed -i "s|^/$|  mg_levels = $lv\n  mg_cycle = '$cy'\n/|" mg-$n/dbns.nml
     ( cd mg-$n && $MGBIN dbns.nml > log 2>&1 )
     echo "-- $n: $(grep -o 'steps = *[0-9]*' mg-$n/log), $(grep 'CPU time' mg-$n/log | awk '{print $4" s"}')"
-    python3 "$HERE/lowMach/cavity_check.py" mg-$n/vtk/$(ls mg-$n/vtk | grep "\.dat$" | sort | tail -n 1):$n | tail -n 1
+    python3 "$HERE/lowMach/cavity_check.py" mg-$n/vtk/$(ls mg-$n/vtk | grep "^dbns.*\.dat$" | sort | tail -n 1):$n | tail -n 1
   done
+fi
+PARBIN=$(dirname "$BIN")/dbns-fmg-fas-mpi
+DECOMP=$(dirname "$BIN")/decomposeMesh
+MPIRUN=${MPIRUN:-mpirun}
+if [ -x "$PARBIN" ] && [ -x "$DECOMP" ] && [ -x "$MGBIN" ]; then
+  echo "== 6. dbns-fmg-fas-mpi: domain decomposition"
+  rm -rf par-sod; python3 "$HERE/sodShockTube/mksod.py" par-sod --nx 200 > /dev/null
+  ( cd par-sod && $DECOMP 3 > log.decompose 2>&1 && $MPIRUN -np 3 $PARBIN dbns-roe.nml > log 2>&1 )
+  rm -rf ser-sod; python3 "$HERE/sodShockTube/mksod.py" ser-sod --nx 200 > /dev/null
+  ( cd ser-sod && $MGBIN dbns-roe.nml > log 2>&1 )
+  python3 - <<PYEOF
+import numpy as np, glob
+a = np.loadtxt(sorted(glob.glob('ser-sod/vtk/dbns_*.dat'))[-1]); b = np.loadtxt(sorted(glob.glob('par-sod/vtk/dbns_*.dat'))[-1])
+print('-- Sod, 3 processes: max |parallel - serial| = %.2e' % np.abs(a - b).max())
+PYEOF
+  rm -rf par-cav; python3 "$HERE/lowMach/mkcavity.py" par-cav --nx 32 --M 0.01 > /dev/null
+  sed -i "s|^/$|  mg_levels = 4\n  mg_cycle = 'V'\n/|" par-cav/dbns.nml
+  ( cd par-cav && $DECOMP 2 > log.decompose 2>&1 && $MPIRUN -np 2 $PARBIN dbns.nml > log 2>&1 )
+  echo "-- cavity mgV, 2 processes: $(grep -o 'steps = *[0-9]*' par-cav/log), $(grep 'Wall time' par-cav/log | awk '{print $4" s"}')"
+  python3 "$HERE/lowMach/cavity_check.py" par-cav/vtk/$(ls par-cav/vtk | grep "^dbns.*\.dat$" | sort | tail -n 1):mgV-np2 | tail -n 1
 fi
 echo "figures in $WORK"

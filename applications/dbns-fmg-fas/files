@@ -3,6 +3,14 @@ parameters.f90
 utils.f90
 matrix.f90
 geometry.f90
+mpi_module.f90
+exchange.f90
+global_sum_mpi.f90
+global_isum_mpi.f90
+global_max_mpi.f90
+global_min_mpi.f90
+synchronize_mpi.f90
+abort_mission_mpi.f90
 sparse_matrix.f90
 node_interpolation.f90
 gradients.f90
@@ -12,6 +20,7 @@ dbns_parameters.f90
 dbns_physics.f90
 dbns_fluxes.f90
 dbns_fields.f90
+dbns_parallel.f90
 dbns_boundary.f90
 dbns_sgs.f90
 dbns_walldist.f90

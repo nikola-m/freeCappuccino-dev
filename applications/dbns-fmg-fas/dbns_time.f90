@@ -19,6 +19,7 @@ use geometry, only: numCells, vol
 use dbns_parameters
 use dbns_fields, only: con, con0, conk, res, specrad
 use dbns_residual, only: compute_residual
+use mpi_module, only: par_min
 
 implicit none
 
@@ -47,6 +48,7 @@ real(dp) function stable_time_step()
       stable_time_step = min( stable_time_step, cfl*vol(inp)/(0.5_dp*specrad(inp)) )
     endif
   enddo
+  stable_time_step = par_min( stable_time_step )
 
 end function
 

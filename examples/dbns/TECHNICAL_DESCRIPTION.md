@@ -268,3 +268,45 @@ linearisation; the pressure force at walls and symmetry planes is not linearised
 to `inner_tolerance` within 25 cycles is still not reached on the NACA steps (asymptotic rate 0.90-0.94). Needs `local_dtau = T`;
 with another time scheme than dual/steady the keyword is reset to 'point'. A scalar line stage (Rusanov-type Jacobian without P^-1
 in M) tried earlier needed CFL 0.3 and an over-relaxation of 2 and was slower than the point smoother; it was replaced by this block form.
+
+## 11. Parallel version (MPI, domain decomposition)
+
+SPMD: `dbns-fmg-fas` compiled with `-DUSE_MPI` (`bin/dbns-fmg-fas-mpi`); without it the same sources build the serial binary,
+which contains no MPI calls (the parallel helpers reduce to identities, `src/mpi/mpi_module.f90`).
+
+**Decomposition** (`applications/decomposeMesh`). The cell graph (face neighbours) is partitioned with METIS (recursive bisection
+for <= 8 parts, k-way above, contiguous parts) - minimum edge cut = minimum number of process faces at a given balance - or, without
+METIS, by recursive inertial / coordinate bisection at the weighted median. Each part is written as a complete native case in
+`processorN/`: local cells, faces and points keep the relative order of the global mesh; all global patches are kept (in the same
+order, possibly empty), followed by one `process` patch per neighbour, `procBoundary<p>to<q>`, whose faces are the global inner faces
+between the two parts ordered by global face index (same order on both sides; on the side where the local cell was the global
+neighbour the face nodes are reversed). `polyMesh/process` lists the neighbour ranks, `cellmap`/`facemap` the global indices, `0/*`
+the restricted initial fields.
+
+**Halo.** The boundary slot `numCells + k` of a process face (where the ghost state of a physical boundary is kept) holds the
+value of the cell on the other side. `mpi_module` builds a halo descriptor per neighbour (send cells = owners of the process
+faces, receive slots) and exchanges any `(nv, numTotal)` array with `MPI_Irecv` / `MPI_Isend` / `MPI_Waitall` and separate
+send/receive buffers; `halo_start`/`halo_finish` split the exchange so that the inner-face loop of the residual runs while the
+limited gradients are in transit. The halo cell centres (`geometry: xcb, ycb, zcb`, the face centre on physical boundaries) are
+exchanged once; with them a process face is an inner face with interpolation factor `fpro = |x_f - x_P| / (|x_f - x_P| + |x_f - x_N|)`
+and `dfpro = S.S / S.(x_N - x_P)`; each side updates only its own cell, so the flux is computed twice with the same data.
+
+**What is exchanged.** Primitive state (after every update of the primitives); limited gradients + viscous gradients + mu_t
+(overlapped); for Gauss gradients the process-face values are interpolated, for least squares the halo value is used directly
+(`xcb` = halo centre); limiter extrema include the halo cells. SST: k, omega, mu_t, F1 and (second order) their limited gradients;
+the free stream is taken from the lowest rank that has an inlet / farfield patch. Global reductions: time step, `dtau` if not local,
+residual norms, monitor extrema, reference lengths, Venkatakrishnan range and total volume. Wall distance: the wall triangles of
+all processes are gathered on every process (exact, unchanged algorithm).
+
+**Multigrid.** Every process agglomerates its own cells (agglomerates never cross a process boundary; process faces take no part in
+the boundary rules). A coarse process face is built per pair (local agglomerate, remote agglomerate); the remote parent is received
+through the finer halo, and the faces are ordered by (agglomerate of the lower rank, agglomerate of the higher rank) - the same
+order on both sides. Each level has its own halo; the coarse residual treats process faces as inner faces with the received
+(state, T, mu_t) and the remote coarse cell centre. The number of levels is decided from global cell counts, so all processes run the
+same cycle. Prolongation and correction smoothing use local neighbours only; lines of the line smoother end at process faces.
+
+**Output.** Each process writes its `.vtu` piece; rank 0 writes `.pvtu`/`.pvd`; the `.dat`, sample, wall and monitor files are
+gathered to rank 0 in global order. Restart files are per process (same decomposition required).
+
+**Verification** (see README): explicit and single-grid runs agree with serial to round-off (Sod 1e-16, cavity 1e-9, SST plate
+1e-13), parallel restart is bit-identical, multigrid converges to the same solution in a slightly different number of cycles.

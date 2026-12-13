@@ -1,35 +1,22 @@
 !
 !***********************************************************************
 !
-  subroutine global_min(phi) 
+  subroutine global_min(phi)
 !
 !***********************************************************************
 !
-!   Estimates global minimum value of phi among all processes.
-!   Every process creates it own minimum end stores it phi.
-!   Than it all gets gathered and summed and sent back to each process.                       
+!   Global minimum of phi over all processes (all processes get the
+!   result). Serial: phi unchanged.
 !
 !***********************************************************************
 !
   use types
-  use mpi 
+  use mpi_module, only: par_min
 
   implicit none
 
-  real(dp) :: phi
+  real(dp), intent(inout) :: phi
 
-  real(dp) :: phimin
-  integer :: ierr
-
-  call mpi_allreduce      &               
-   (phi,                  & ! send buffer
-    phimin,               & ! recv buffer 
-    1,                    & ! length     
-    mpi_double_precision, & ! datatype  
-    mpi_min,              & ! operation 
-    mpi_comm_world,       & ! communicator            
-    ierr) 
-
-  phi = phimin
+  phi = par_min( phi )
 
   end subroutine global_min

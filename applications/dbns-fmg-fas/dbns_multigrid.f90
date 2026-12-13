@@ -32,6 +32,11 @@ module dbns_multigrid
 !   correction is prolongated to the next finer level, and so on up to level 2; then the normal FAS cycles on
 !   level 1 follow (Lygidakis et al. sec. 3.2).
 !
+!   Parallel run: the agglomerates stay inside the subdomains (dbns_agglomeration); on the coarse levels the
+!   process faces are inner faces whose neighbour state (primitives, temperature, mu_t) is received through the
+!   halo of the level before every coarse residual. The prolongation and the correction smoothing use the local
+!   coarse/fine neighbours only.
+!
 use types
 use geometry, only: numCells, bctype
 use dbns_parameters
@@ -43,6 +48,8 @@ use dbns_dualtime, only: dual_step_setup, dual_step_finish, pseudo_time_step, fi
                          precondition_state
 use dbns_lines, only: fine_lines, build_lines, line_prepare, line_stage
 use dbns_agglomeration
+use mpi_module, only: halo_exchange, par_min
+use dbns_parallel, only: zone_rank
 
 implicit none
 
@@ -501,7 +508,7 @@ subroutine coarse_smooth(l, a0, a1, a2, dt, rnorm)
         endif
       enddo
       if ( .not. local_dtau ) then
-        dmin = minval( L_%dtau )
+        dmin = par_min( minval( L_%dtau ) )
         L_%dtau = dmin
       endif
       rnorm = residual_norm( L_%nc, L_%con, L_%g )
@@ -542,19 +549,31 @@ subroutine coarse_residual(L, w, r)
   real(dp), intent(in)  :: w(nvar,L%nc)
   real(dp), intent(out) :: r(nvar,L%nc)
 
-  real(dp), allocatable, save :: q(:,:), tc(:)
-  integer :: f, a, b, k, ib
+  real(dp), allocatable, save :: q(:,:), tc(:), qx(:,:)
+  integer :: f, a, b, k, ib, nt
   real(dp) :: flux(nvar), fvis(nvar), qg(nvar), qf(nvar), smax, smax_pc, are, n(3), d, nu, Tg, mutb
 
+  nt = L%nc + L%nfb
   if ( allocated(q) ) then
-    if ( size(q,2) < L%nc ) deallocate( q, tc )
+    if ( size(q,2) < nt ) deallocate( q, tc, qx )
   endif
-  if ( .not. allocated(q) ) allocate( q(nvar,L%nc), tc(L%nc) )
+  if ( .not. allocated(q) ) allocate( q(nvar,nt), tc(nt), qx(nvar+2,nt) )
 
   do a = 1, L%nc
     q(:,a) = prim_from_con( w(:,a) )
     tc(a) = temperature( q(1,a), q(5,a) )
   enddo
+
+  ! halo cells of the process faces: state (q, T, mu_t) at position nc + boundary face
+  if ( L%halo%n > 0 ) then
+    do a = 1, L%nc
+      qx(1:nvar,a) = q(:,a); qx(nvar+1,a) = tc(a); qx(nvar+2,a) = L%mut(a)
+    enddo
+    call halo_exchange( L%halo, qx(:,1:nt) )
+    do k = L%nc+1, nt
+      q(:,k) = qx(1:nvar,k); tc(k) = qx(nvar+1,k)
+    enddo
+  endif
 
   r = 0.0_dp
   L%specrad = 0.0_dp
@@ -584,6 +603,22 @@ subroutine coarse_residual(L, w, r)
     a = L%bown(k); ib = L%bzone(k)
     are = sqrt( sum(L%bsf(:,k)**2) )
     if ( are <= 0.0_dp ) cycle
+    if ( zone_rank(ib) >= 0 ) then
+      ! process face: inner face with the halo cell b, only the own cell is updated
+      b = L%nc + k
+      call inviscid_flux( q(:,a), q(:,b), L%bsf(1,k), L%bsf(2,k), L%bsf(3,k), flux, smax, smax_pc )
+      if ( viscous ) then
+        d = sqrt( sum( (L%bxn(:,k) - L%xc(:,a))**2 ) )
+        call thin_layer( q(:,a), tc(a), q(:,b), tc(b), are, d, 0.5_dp*(L%mut(a)+qx(nvar+2,b)), fvis, nu )
+        flux = flux - fvis
+        smax = smax + 2.0_dp*nu/d
+        smax_pc = smax_pc + 2.0_dp*nu/d
+      endif
+      r(:,a) = r(:,a) - flux
+      L%specrad(a) = L%specrad(a) + smax*are
+      L%specrad_pc(a) = L%specrad_pc(a) + smax_pc*are
+      cycle
+    endif
     if ( bctype(ib) == 'empty' ) then
       r(2:4,a) = r(2:4,a) - q(5,a)*L%bsf(:,k)
       cycle

@@ -1,21 +1,24 @@
 !
 !***********************************************************************
 !
-  subroutine synchronize 
+  subroutine synchronize
 !
 !***********************************************************************
 !
-!  Calls mpi_barrier and syncronizes all processes at an end of a task.                      
+!  Calls mpi_barrier and synchronizes all processes at the end of a task.
+!  Serial: nothing.
 !
 !***********************************************************************
 !
-  use types
+#ifdef USE_MPI
   use mpi
+#endif
 
   implicit none
 
+#ifdef USE_MPI
   integer :: ierr
-
-  CALL MPI_BARRIER(MPI_COMM_WORLD,IERR)
+  call MPI_Barrier( MPI_COMM_WORLD, ierr )
+#endif
 
   end subroutine

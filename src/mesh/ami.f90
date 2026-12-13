@@ -70,7 +70,7 @@ module ami
   use types
   use geometry, only: numCells, numInnerFaces, numBoundaryFaces, numFaces, numTotal, numBoundaries, nper, nomax,           &
                       nfaces, startFace, iBndValueStart, startFaceTwin, bcname, bctype,                                     &
-                      owner, neighbour, node, nnodes, arx, ary, arz, xf, yf, zf, xc, yc, zc, facint, Df,                   &
+                      owner, neighbour, node, nnodes, arx, ary, arz, xf, yf, zf, xc, yc, zc, xcb, ycb, zcb, facint, Df,  &
                       interpolation_coeff_variant
   use ami_supermesh
 
@@ -1215,6 +1215,13 @@ subroutine ami_insert_faces(talk)
   numBoundaryFaces = numBndNew
   numFaces = numFacesNew
   numTotal = numCells + numBoundaryFaces
+
+  ! Point across each boundary face (used by the least-squares gradients): the face centre.
+  if ( allocated(xcb) ) deallocate( xcb, ycb, zcb )
+  allocate( xcb(numBoundaryFaces), ycb(numBoundaryFaces), zcb(numBoundaryFaces) )
+  xcb = xf(numInnerFaces+1:numFaces)
+  ycb = yf(numInnerFaces+1:numFaces)
+  zcb = zf(numInnerFaces+1:numFaces)
 
   nAMIfaces = nNew
 

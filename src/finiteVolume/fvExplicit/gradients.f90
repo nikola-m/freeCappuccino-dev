@@ -744,7 +744,7 @@ subroutine slope_limiter_face_based(phi, dPhidxi, option_limiter, ghost_bounds, 
   real(dp), parameter :: yt = 1.5_dp
   real(dp), dimension(:), allocatable :: phimax, phimin, psi
   logical :: use_ghosts
-  integer :: ilim, iface, i, ijp, ijn, ijb
+  integer :: ilim, iface, i, ijp, ijn, ijb, ib
   real(dp) :: K, range, voltot, tol, d2
 
   select case ( option_limiter )
@@ -774,23 +774,34 @@ subroutine slope_limiter_face_based(phi, dPhidxi, option_limiter, ghost_bounds, 
     phimin(ijn) = min( phimin(ijn), phi(ijp) )
   enddo
 
-  if ( use_ghosts ) then
-    do i = 1, numBoundaryFaces
-      iface = numInnerFaces + i
+  ! Boundary faces. On a 'process' boundary of a decomposed mesh (parallel run) the slot holds the halo cell
+  ! (a face neighbour): always included.
+  do ib = 1, numBoundaries
+    if ( .not. use_ghosts .and. bctype(ib) /= 'process' ) cycle
+    do i = 1, nfaces(ib)
+      iface = startFace(ib) + i
       ijp = owner(iface)
-      ijb = numCells + i
+      ijb = iBndValueStart(ib) + i
       phimax(ijp) = max( phimax(ijp), phi(ijb) )
       phimin(ijp) = min( phimin(ijp), phi(ijb) )
     enddo
-  endif
+  enddo
 
-  range = maxval(phimax) - minval(phimin)
+  range = maxval(phimax)
+  d2 = minval(phimin)
+  voltot = sum( vol(1:numCells) )
+#ifdef USE_MPI
+  ! global range and volume (Venkatakrishnan eps^2; external wrappers of src/mpi)
+  call global_max( range )
+  call global_min( d2 )
+  call global_sum( voltot )
+#endif
+  range = range - d2
   if ( range <= 0.0_dp ) then         ! uniform field
     deallocate( phimax, phimin, psi )
     return
   endif
   tol = 1.0e-12_dp*range               ! |d2| below this: no limiting from that face
-  voltot = sum( vol(1:numCells) )
 
   ! 2. Limiter factor = min over faces
   psi = 1.0_dp
@@ -1250,15 +1261,15 @@ subroutine create_matrix_lsq
  
 
 
-  ! Boundary faces:
+  ! Boundary faces (xcb = face centre, or the halo cell centre on a 'process' boundary):
   do i=1,numBoundaryFaces
 
     iface = numInnerFaces + i
     ijp = owner(iface)
 
-    Dx = xf(iface)-xc(ijp)
-    Dy = yf(iface)-yc(ijp)
-    Dz = zf(iface)-zc(ijp)
+    Dx = xcb(i)-xc(ijp)
+    Dy = ycb(i)-yc(ijp)
+    Dz = zcb(i)-zc(ijp)
 
     Dmat(1,ijp) = Dmat(1,ijp) + Dx*Dx
     Dmat(4,ijp) = Dmat(4,ijp) + Dy*Dy
@@ -1362,9 +1373,9 @@ subroutine grad_lsq(Phi,dPhidxi)
 
     delta = Phi(ijn)-Phi(ijp)
 
-    Dx = ( xf(iface)-xc(ijp) ) * delta 
-    Dy = ( yf(iface)-yc(ijp) ) * delta
-    Dz = ( zf(iface)-zc(ijp) ) * delta 
+    Dx = ( xcb(i)-xc(ijp) ) * delta 
+    Dy = ( ycb(i)-yc(ijp) ) * delta
+    Dz = ( zcb(i)-zc(ijp) ) * delta 
 
     dPhidxi(1,ijp) = dPhidxi(1,ijp) + Dx
     dPhidxi(2,ijp) = dPhidxi(2,ijp) + Dy
@@ -1774,11 +1785,11 @@ subroutine create_matrix_lsq_dm
     iface = numInnerFaces + i
     ijp = owner(iface)
 
-    w = 1.0_dp/((xf(iface)-xc(ijp))**2+(yf(iface)-yc(ijp))**2+(zf(iface)-zc(ijp))**2)
+    w = 1.0_dp/((xcb(i)-xc(ijp))**2+(ycb(i)-yc(ijp))**2+(zcb(i)-zc(ijp))**2)
 
-    Dx = xf(iface)-xc(ijp)
-    Dy = yf(iface)-yc(ijp)
-    Dz = zf(iface)-zc(ijp)
+    Dx = xcb(i)-xc(ijp)
+    Dy = ycb(i)-yc(ijp)
+    Dz = zcb(i)-zc(ijp)
 
     Dmat(1,ijp) = Dmat(1,ijp) + w*Dx*Dx
     Dmat(4,ijp) = Dmat(4,ijp) + w*Dy*Dy
@@ -1927,11 +1938,11 @@ subroutine grad_lsq_dm(Phi,dPhidxi)
     ijn = numCells+i
 
     w = ( Phi(ijn)-Phi(ijp) ) &
-       /( (xf(iface)-xc(ijp))**2+(yf(iface)-yc(ijp))**2+(zf(iface)-zc(ijp))**2 )
+       /( (xcb(i)-xc(ijp))**2+(ycb(i)-yc(ijp))**2+(zcb(i)-zc(ijp))**2 )
 
-    Dx = w*(xf(iface)-xc(ijp)) 
-    Dy = w*(yf(iface)-yc(ijp))
-    Dz = w*(zf(iface)-zc(ijp)) 
+    Dx = w*(xcb(i)-xc(ijp)) 
+    Dy = w*(ycb(i)-yc(ijp))
+    Dz = w*(zcb(i)-zc(ijp)) 
 
     dPhidxi(1,ijp) = dPhidxi(1,ijp) + Dx
     dPhidxi(2,ijp) = dPhidxi(2,ijp) + Dy

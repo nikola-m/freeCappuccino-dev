@@ -1,38 +1,22 @@
 !
 !***********************************************************************
 !
-  subroutine global_sum(phi) 
+  subroutine global_sum(phi)
 !
 !***********************************************************************
 !
-!   Estimates global sum among all processors.
-!   Used e.g. in dot product. Every process creates it own sum
-!   end stores it in phi. Than it all gets gathered and summed and sent
-!   back to each process.                       
+!   Global sum of phi over all processes (all processes get the result),
+!   e.g. for dot products. Serial: phi unchanged.
 !
 !***********************************************************************
 !
   use types
-  use mpi
-  
+  use mpi_module, only: par_sum
+
   implicit none
 
   real(dp), intent(inout) :: phi
 
-  integer :: ierr
-  real(dp) :: phisum
-
-  CALL MPI_BARRIER(MPI_COMM_WORLD,IERR)
-
-  CALL MPI_ALLREDUCE      &               
-   (phi,                  & ! send buffer
-    phisum,               & ! recv buffer 
-    1,                    & ! length     
-    MPI_DOUBLE_PRECISION, & ! datatype  mpi_double_precision
-    MPI_SUM,              & ! operation 
-    MPI_COMM_WORLD,       & ! communicator            
-    ierr) 
-
-  phi = phisum
+  phi = par_sum( phi )
 
   end subroutine global_sum

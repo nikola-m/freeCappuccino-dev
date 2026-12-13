@@ -42,6 +42,9 @@ module dbns_turbulence
 !   Not included: 2/3 rho k in the momentum flux, k in the total energy, compressibility corrections,
 !   turbulence equations on the coarse multigrid levels (they only receive the restricted mu_t).
 !
+!   Parallel run: process faces are inner faces with the halo cell (boundary slot) as neighbour; the halo values
+!   of k, omega, mu_t, F1 (and the limited gradients of k, omega) are exchanged after every update.
+!
 use types
 use geometry
 use gradients, only: grad, slope_limiter_face_based
@@ -49,6 +52,8 @@ use dbns_parameters
 use dbns_physics
 use dbns_fields
 use dbns_walldist, only: compute_wall_distance
+use dbns_parallel
+use mpi_module, only: myid, par_sum, par_min, par_max, fine_halo, halo_exchange
 
 implicit none
 
@@ -82,8 +87,8 @@ subroutine turb_init
 ! 'inlet' (or 'farfield') face: k = 1.5 (Tu |U|)^2, omega = rho k/(mut_ratio mu).
 !
   implicit none
-  integer :: ib, ibf, inp
-  real(dp) :: uref, rref, mref
+  integer :: ib, ibf, inp, iown
+  real(dp) :: uref, rref, mref, fs(3)
 
   call compute_wall_distance
 
@@ -106,13 +111,21 @@ subroutine turb_init
       exit
     endif
   enddo
-  if ( ibf == 0 ) then
+  ! Parallel: the free stream of the lowest-rank process that has such a patch
+  iown = huge(1)
+  if ( ibf > 0 ) iown = myid
+  iown = par_min( iown )
+  if ( iown == huge(1) ) then
     write(*,'(a)') '  dbns: the turbulence model takes its free stream from an inlet / farfield patch: none found'
     stop
   endif
-  rref = qbnd(1,ibf)
-  uref = sqrt( sum( qbnd(2:4,ibf)**2 ) )
-  mref = dynamic_viscosity( temperature( qbnd(1,ibf), qbnd(5,ibf) ) )
+  fs = 0.0_dp
+  if ( myid == iown ) fs = [ qbnd(1,ibf), sqrt( sum( qbnd(2:4,ibf)**2 ) ), &
+                             dynamic_viscosity( temperature( qbnd(1,ibf), qbnd(5,ibf) ) ) ]
+  fs = par_sum( fs )
+  rref = fs(1)
+  uref = fs(2)
+  mref = fs(3)
   k_inf = max( 1.5_dp*( turb_Tu*uref )**2, 1.0e-10_dp )
   w_inf = rref*k_inf/( turb_mut_ratio*mref )
 
@@ -127,8 +140,8 @@ subroutine turb_init
 
   write(*,'(a)') '  Turbulence model: k-omega SST (2003)'
   write(*,'(4x,a,es11.4,a,es11.4)') 'free stream:  k = ', k_inf, '   omega = ', w_inf
-  write(*,'(4x,a,es11.4,a,es11.4)') 'wall distance of the cell centres: min ', minval(wallDistance), &
-                                    ', max ', maxval(wallDistance)
+  write(*,'(4x,a,es11.4,a,es11.4)') 'wall distance of the cell centres: min ', par_min(minval(wallDistance)), &
+                                    ', max ', par_max(maxval(wallDistance))
   write(*,'(a)') ' '
 
 end subroutine
@@ -156,6 +169,7 @@ subroutine boundary_values
   real(dp) :: un, are
 
   do ib = 1, numBoundaries
+    if ( is_process(ib) ) cycle
     do i = 1, nfaces(ib)
       iface = startFace(ib) + i
       ijp = owner(iface)
@@ -179,6 +193,10 @@ subroutine boundary_values
     enddo
   enddo
 
+  ! halo cells
+  call exchange_scalar( tk )
+  call exchange_scalar( tw )
+
 end subroutine
 
 
@@ -186,6 +204,7 @@ subroutine boundary_mut
   implicit none
   integer :: ib, i, iface, ijb
   do ib = 1, numBoundaries
+    if ( is_process(ib) ) cycle
     do i = 1, nfaces(ib)
       iface = startFace(ib) + i
       ijb = iBndValueStart(ib) + i
@@ -196,6 +215,7 @@ subroutine boundary_mut
       endif
     enddo
   enddo
+  call exchange_scalar( mu_t )
 end subroutine
 
 
@@ -236,6 +256,7 @@ subroutine blending_and_rates
     mutS(inp) = sm
     crossd(inp) = 2.0_dp*(1.0_dp-F1(inp))*den(inp)*sigW2*dot_product( dKdx(:,inp), dWdx(:,inp) )/tw(inp)
   enddo
+  call exchange_scalar( F1 )
 
 end subroutine
 
@@ -258,6 +279,7 @@ subroutine scalar_gradient(phi, dphi)
   real(dp), intent(in) :: phi(numTotal)
   real(dp), intent(inout) :: dphi(3,numTotal)
   phiw = phi
+  call process_face_values( phi, phiw )
   call grad( phiw, dphi, trim(gradient_scheme) )
 end subroutine
 
@@ -308,7 +330,7 @@ subroutine turb_stage(istage, alpha, dtau, a0, a1_, a2_, dt)
     do inp = 1, numCells
       rn = rn + ( (tw(inp)-tw0(inp))/tw0(inp) )**2
     enddo
-    turb_residual = sqrt( rn/numCells )
+    turb_residual = sqrt( par_sum(rn)/par_sum(numCells) )
     call boundary_values
   endif
 
@@ -327,6 +349,10 @@ subroutine limited_gradients
       dWlim(:,inp) = pdamp(inp)*dWlim(:,inp)
     enddo
   endif
+  if ( has_process ) then
+    call halo_exchange( fine_halo, dKlim )
+    call halo_exchange( fine_halo, dWlim )
+  endif
 end subroutine
 
 
@@ -335,7 +361,7 @@ subroutine assemble
 ! b and J of both equations for the current k, omega, mu_t (see the module header).
 !
   implicit none
-  integer :: inp, ib, i, iface, ijp, ijn, ijb
+  integer :: inp, ib, i, iface, ijp, ijn, ijb, k
   real(dp) :: are, dn, flx, lam, mu_p, mu_n, mut_p, mut_n, ck, cw, f1f, mf, mtf, bet, alph, nut, prod
 
   ! Sources: production explicit, destruction linearised (omega: 2 beta rho omega, Newton)
@@ -385,9 +411,35 @@ subroutine assemble
     endif
   enddo
 
+  ! Process faces: inner faces with the halo cell as neighbour, only the own cell is updated
+  do ib = 1, numBoundaries
+    if ( .not. is_process(ib) ) cycle
+    do i = 1, nfaces(ib)
+      iface = startFace(ib) + i
+      ijp = owner(iface)
+      ijb = iBndValueStart(ib) + i
+      k = ijb - numCells
+      lam = fpro(k)
+      mu_p = dynamic_viscosity(T(ijp)); mu_n = dynamic_viscosity(T(ijb))
+      mf = (1.0_dp-lam)*mu_p + lam*mu_n
+      mtf = (1.0_dp-lam)*mu_t(ijp) + lam*mu_t(ijb)
+      f1f = (1.0_dp-lam)*F1(ijp) + lam*F1(ijb)
+      ck = ( mf + ( f1f*sigK1 + (1.0_dp-f1f)*sigK2 )*mtf )*dfpro(k)
+      cw = ( mf + ( f1f*sigW1 + (1.0_dp-f1f)*sigW2 )*mtf )*dfpro(k)
+      flx = mflux(iface)
+
+      bk(ijp) = bk(ijp) + ( ck + max(-flx,0.0_dp) )*tk(ijb)
+      jk(ijp) = jk(ijp) + ( ck + max(-flx,0.0_dp) )
+      bw(ijp) = bw(ijp) + ( cw + max(-flx,0.0_dp) )*tw(ijb)
+      jw(ijp) = jw(ijp) + ( cw + max(-flx,0.0_dp) )
+
+      if ( turb_second_order ) call high_order_process( iface, k, ijp, ijb, flx )
+    enddo
+  enddo
+
   ! Boundary faces with a prescribed face value (wall diffusion, inflow)
   do ib = 1, numBoundaries
-    if ( bctype(ib) == 'empty' .or. bctype(ib) == 'symmetry' ) cycle
+    if ( bctype(ib) == 'empty' .or. bctype(ib) == 'symmetry' .or. is_process(ib) ) cycle
     do i = 1, nfaces(ib)
       iface = startFace(ib) + i
       ijp = owner(iface)
@@ -440,6 +492,41 @@ contains
       d = d - s/phi
     endif
   end subroutine
+
+end subroutine
+
+
+subroutine high_order_process(iface, k, ijp, ijb, flx)
+!
+! Second-order part of the convective flux through process face iface (boundary face k, halo slot ijb) for the
+! own cell ijp; flx = F out of ijp. Upwind cell: ijp, or the halo cell (centre xcb) with its limited gradients.
+!
+  implicit none
+  integer,  intent(in) :: iface, k, ijp, ijb
+  real(dp), intent(in) :: flx
+
+  real(dp) :: r(3), dk, dw
+
+  if ( flx >= 0.0_dp ) then
+    r = [ xf(iface)-xc(ijp), yf(iface)-yc(ijp), zf(iface)-zc(ijp) ]
+    dk = dot_product( dKlim(:,ijp), r )
+    dw = dot_product( dWlim(:,ijp), r )
+  else
+    r = [ xf(iface)-xcb(k), yf(iface)-ycb(k), zf(iface)-zcb(k) ]
+    dk = dot_product( dKlim(:,ijb), r )
+    dw = dot_product( dWlim(:,ijb), r )
+  endif
+
+  if ( -flx*dk >= 0.0_dp ) then
+    bk(ijp) = bk(ijp) - flx*dk
+  else
+    jk(ijp) = jk(ijp) + flx*dk/tk(ijp)
+  endif
+  if ( -flx*dw >= 0.0_dp ) then
+    bw(ijp) = bw(ijp) - flx*dw
+  else
+    jw(ijp) = jw(ijp) + flx*dw/tw(ijp)
+  endif
 
 end subroutine
 

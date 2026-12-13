@@ -53,6 +53,7 @@ module dbns_lines
 use types
 use dbns_parameters
 use dbns_physics
+use mpi_module, only: par_sum
 
 implicit none
 
@@ -265,8 +266,8 @@ subroutine build_lines(ls, nc, nfi, own, nei, sf, dpn, nfb, bown, bempty, bwall,
   allocate( ls%Dinv(nvar,nvar,nlc), ls%X(nvar,nvar,nlc), ls%yw(nvar,nlc) )
   ls%Lm = 0.0_dp; ls%Dinv = 0.0_dp; ls%X = 0.0_dp
 
-  if ( len_trim(label) > 0 ) write(*,'(4x,a,a,i7,a,i8,a,f6.1,a)') trim(label), ': ', nl, ' lines, ', nlc, &
-       ' cells (', 100.0_dp*nlc/max(nc,1), ' %)'
+  if ( len_trim(label) > 0 ) write(*,'(4x,a,a,i7,a,i8,a,f6.1,a)') trim(label), ': ', par_sum(nl), ' lines, ', &
+       par_sum(nlc), ' cells (', 100.0_dp*par_sum(nlc)/max(par_sum(nc),1), ' %)'
 
 contains
 

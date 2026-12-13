@@ -35,12 +35,22 @@ module dbns_agglomeration
 !   centre and area-weighted reference boundary state (qbnd, Tbnd) (step 10). 'empty' faces are kept per
 !   patch as well, so a one-layer 2D mesh stays 2D on every level.
 !
+!   Parallel run (domain decomposition): the agglomerates do not cross process boundaries - every process
+!   agglomerates its subdomain. 'process' faces take no part in the boundary rules (like 'empty'). A coarse process
+!   face is built for every pair (local agglomerate, remote agglomerate) that shares fine process faces (the parent
+!   of the remote cell is received through the halo of the finer level); the coarse process faces of a neighbour
+!   are ordered by the pair (agglomerate of the lower rank, agglomerate of the higher rank), the same order on both
+!   sides. Every level has its own halo (communication pattern, received values at position nc + boundary face)
+!   and the centres of the remote coarse cells (bxn). The number of levels is the same on all processes.
+!
 use types
 use geometry, only: numCells, numInnerFaces, numBoundaries, nfaces, startFace, owner, neighbour, &
-                    arx, ary, arz, xf, yf, zf, xc, yc, zc, vol, bctype
+                    arx, ary, arz, xf, yf, zf, xc, yc, zc, vol, bctype, xcb, ycb, zcb
 use dbns_parameters
 use dbns_fields, only: qbnd, Tbnd, agg_map
 use dbns_lines, only: line_set
+use mpi_module, only: halo_t, halo_build, halo_exchange, par_sum, par_max, myid, nproc
+use dbns_parallel, only: zone_rank
 
 implicit none
 
@@ -65,6 +75,9 @@ type mg_level
   real(dp), allocatable :: res(:,:), specrad(:), specrad_pc(:), dtau(:), sdt(:)
   real(dp), allocatable :: mut(:)                    ! eddy viscosity (volume-weighted from the fine level)
   type(line_set) :: lines                           ! lines of the block line-implicit smoother (levels >= 2)
+  ! parallel run
+  type(halo_t) :: halo                              ! halo of the process faces (received value at nc + face)
+  real(dp), allocatable :: bxn(:,:)                  ! centre of the remote cell across a process face
 end type
 
 type(mg_level), allocatable, target :: lev(:)
@@ -93,19 +106,21 @@ subroutine build_levels
 
   allocate( lev(mg_levels) )
   call fine_level( lev(1) )
+  call level_halo( lev(1) )
   call adjacency( lev(1) )
   call boundary_marks( lev(1) )
 
   write(*,'(a)') '  Agglomeration multigrid ('//trim(mg_agglomeration)//', max. cells per agglomerate: interior ' &
                  //trim(itoa(mg_max_agg))//', boundary '//trim(itoa(mg_max_agg_bnd))//'):'
   write(*,'(4x,a)') 'level     cells   inner f.  bnd faces  ratio  singletons  max. members'
-  write(*,'(4x,i3,3i11,f7.2,i12,i14)') 1, lev(1)%nc, lev(1)%nfi, lev(1)%nfb, 1.0, 0, 1
+  write(*,'(4x,i3,3i11,f7.2,i12,i14)') 1, par_sum(lev(1)%nc), par_sum(lev(1)%nfi), par_sum(lev(1)%nfb), 1.0, 0, 1
 
+  ! (global counts, so that all processes have the same number of levels)
   nlev = 1
   do l = 1, mg_levels-1
-    if ( lev(l)%nc < 8 ) exit
+    if ( par_sum(lev(l)%nc) < 8*nproc ) exit
     call agglomerate( lev(l), lev(l+1) )
-    if ( real(lev(l+1)%nc,dp) > 0.8_dp*lev(l)%nc ) then
+    if ( real(par_sum(lev(l+1)%nc),dp) > 0.8_dp*par_sum(lev(l)%nc) ) then
       write(*,'(4x,a,i0,a)') 'coarsening stalls at level ', l+1, ': not used'
       deallocate( lev(l)%parent )
       exit
@@ -113,8 +128,9 @@ subroutine build_levels
     call adjacency( lev(l+1) )
     call boundary_marks( lev(l+1) )
     nlev = l+1
-    write(*,'(4x,i3,3i11,f7.2,i12,i14)') l+1, lev(l+1)%nc, lev(l+1)%nfi, lev(l+1)%nfb, &
-         real(lev(l)%nc,dp)/lev(l+1)%nc, count(lev(l+1)%nmem == 1), maxval(lev(l+1)%nmem)
+    write(*,'(4x,i3,3i11,f7.2,i12,i14)') l+1, par_sum(lev(l+1)%nc), par_sum(lev(l+1)%nfi), par_sum(lev(l+1)%nfb), &
+         real(par_sum(lev(l)%nc),dp)/par_sum(lev(l+1)%nc), par_sum(count(lev(l+1)%nmem == 1)), &
+         par_max(maxval(lev(l+1)%nmem))
   enddo
   write(*,'(a)') ' '
 
@@ -188,6 +204,46 @@ subroutine fine_level(L)
     enddo
   enddo
 
+  ! Centres of the halo cells (process faces)
+  allocate( L%bxn(3,L%nfb) )
+  L%bxn = L%bxf
+  do k = 1, L%nfb
+    if ( zone_rank(L%bzone(k)) >= 0 ) L%bxn(:,k) = [ xcb(k), ycb(k), zcb(k) ]
+  enddo
+
+end subroutine
+
+
+subroutine level_halo(L)
+!
+! Halo of a level: the process faces (boundary faces of 'process' regions), grouped by region = neighbour
+! process, in the order of the boundary faces; received values are stored at position nc + boundary face.
+! Collective (every process calls it for every level).
+!
+  implicit none
+  type(mg_level), intent(inout) :: L
+  integer :: k, ib, nz, n
+  integer, allocatable :: ranks(:), counts(:), cells(:), slots(:)
+
+  nz = count( zone_rank >= 0 )
+  allocate( ranks(max(nz,1)), counts(max(nz,1)), cells(max(L%nfb,1)), slots(max(L%nfb,1)) )
+  nz = 0
+  n = 0
+  do ib = 1, numBoundaries
+    if ( zone_rank(ib) < 0 ) cycle
+    nz = nz + 1
+    ranks(nz) = zone_rank(ib)
+    counts(nz) = 0
+    do k = 1, L%nfb
+      if ( L%bzone(k) /= ib ) cycle
+      n = n + 1
+      cells(n) = L%bown(k)
+      slots(n) = L%nc + k
+      counts(nz) = counts(nz) + 1
+    enddo
+  enddo
+  call halo_build( L%halo, nz, ranks, counts, cells, slots )
+
 end subroutine
 
 
@@ -234,7 +290,7 @@ subroutine boundary_marks(L)
   real(dp), allocatable :: nfirst(:,:)
   logical, allocatable :: has(:)
 
-  if ( numBoundaries > 62 ) then
+  if ( count( bctype(1:numBoundaries) /= 'process' ) > 62 ) then
     write(*,'(a)') '  dbns: the agglomeration supports at most 62 boundary regions'
     stop
   endif
@@ -250,7 +306,7 @@ subroutine boundary_marks(L)
 
   do k = 1, L%nfb
     ib = L%bzone(k)
-    if ( bctype(ib) == 'empty' ) cycle
+    if ( bctype(ib) == 'empty' .or. bctype(ib) == 'process' ) cycle
     c = L%bown(k)
     L%mask(c) = ibset( L%mask(c), ib-1 )
     n = L%bsf(:,k)/sqrt( sum(L%bsf(:,k)**2) )
@@ -501,9 +557,10 @@ subroutine coarse_geometry(FL, CL, nc2)
   type(mg_level), intent(inout) :: CL
   integer, intent(in) :: nc2
 
-  integer :: f, i, j, a, b, k, cc, nf, nb, ib
-  integer, allocatable :: head(:), nxt(:), oth(:), bhead(:), bnxt(:), bzn(:)
-  real(dp), allocatable :: sacc(:,:), bsacc(:,:), bxacc(:,:), bqacc(:,:), bTacc(:), barea(:)
+  integer :: f, i, j, a, b, k, cc, nf, nb, ib, rem, np, kk
+  integer, allocatable :: head(:), nxt(:), oth(:), bhead(:), bnxt(:), bzn(:), brm(:), rpar(:), plist(:), pown(:), &
+                          k1(:), k2(:), perm(:), tmpl(:)
+  real(dp), allocatable :: sacc(:,:), bsacc(:,:), bxacc(:,:), bqacc(:,:), bTacc(:), barea(:), wk(:), wx(:,:)
   real(dp) :: are, n(3)
   logical :: found
 
@@ -562,21 +619,35 @@ subroutine coarse_geometry(FL, CL, nc2)
     enddo
   enddo
 
-  ! Boundary faces: one per (agglomerate, boundary region)
-  allocate( bhead(nc2), bnxt(FL%nfb), bzn(FL%nfb), bsacc(3,FL%nfb), bxacc(3,FL%nfb), bqacc(nvar,FL%nfb), &
-            bTacc(FL%nfb), barea(FL%nfb) )
+  ! Parallel: agglomerate (on the neighbouring process) of the remote cell of every process face
+  allocate( rpar(FL%nfb) )
+  rpar = 0
+  if ( FL%halo%n > 0 ) then
+    allocate( wk(FL%nc+FL%nfb) )
+    wk(1:FL%nc) = real( FL%parent, dp )
+    call halo_exchange( FL%halo, wk )
+    do f = 1, FL%nfb
+      if ( zone_rank(FL%bzone(f)) >= 0 ) rpar(f) = nint( wk(FL%nc+f) )
+    enddo
+    deallocate( wk )
+  endif
+
+  ! Boundary faces: one per (agglomerate, boundary region); on a process boundary one per
+  ! (agglomerate, remote agglomerate)
+  allocate( bhead(nc2), bnxt(FL%nfb), bzn(FL%nfb), brm(FL%nfb), bsacc(3,FL%nfb), bxacc(3,FL%nfb), &
+            bqacc(nvar,FL%nfb), bTacc(FL%nfb), barea(FL%nfb) )
   bhead = 0; nb = 0
   do f = 1, FL%nfb
-    a = FL%parent(FL%bown(f)); ib = FL%bzone(f)
+    a = FL%parent(FL%bown(f)); ib = FL%bzone(f); rem = rpar(f)
     k = bhead(a); found = .false.
     do while ( k > 0 )
-      if ( bzn(k) == ib ) then
+      if ( bzn(k) == ib .and. brm(k) == rem ) then
         found = .true.; exit
       endif
       k = bnxt(k)
     enddo
     if ( .not. found ) then
-      nb = nb + 1; bzn(nb) = ib; bnxt(nb) = bhead(a); bhead(a) = nb
+      nb = nb + 1; bzn(nb) = ib; brm(nb) = rem; bnxt(nb) = bhead(a); bhead(a) = nb
       bsacc(:,nb) = 0.0_dp; bxacc(:,nb) = 0.0_dp; bqacc(:,nb) = 0.0_dp; bTacc(nb) = 0.0_dp; barea(nb) = 0.0_dp
       k = nb
     endif
@@ -589,15 +660,53 @@ subroutine coarse_geometry(FL, CL, nc2)
   enddo
   CL%nfb = nb
   allocate( CL%bown(nb), CL%bzone(nb), CL%bsf(3,nb), CL%bxf(3,nb), CL%bdn(nb), CL%bq(nvar,nb), CL%bT(nb) )
+  allocate( plist(max(nb,1)), pown(max(nb,1)) )
   ! keep the boundary faces ordered by region (as on the fine mesh)
   k = 0
   do ib = 1, numBoundaries
+    ! process region: the faces ordered by (agglomerate of the lower rank, agglomerate of the higher rank)
+    np = 0
+    if ( zone_rank(ib) >= 0 ) then
+      do a = 1, nc2
+        f = bhead(a)
+        do while ( f > 0 )
+          if ( bzn(f) == ib ) then
+            np = np + 1; plist(np) = f; pown(np) = a
+          endif
+          f = bnxt(f)
+        enddo
+      enddo
+      allocate( k1(np), k2(np), perm(np), tmpl(np) )
+      do kk = 1, np
+        if ( myid < zone_rank(ib) ) then
+          k1(kk) = pown(kk); k2(kk) = brm(plist(kk))
+        else
+          k1(kk) = brm(plist(kk)); k2(kk) = pown(kk)
+        endif
+      enddo
+      call index_sort( np, k2, perm )                ! secondary key, then (stable) primary key
+      tmpl = perm
+      call index_sort( np, k1(tmpl), perm )
+      perm = tmpl(perm)
+      plist(1:np) = plist(perm); pown(1:np) = pown(perm)
+      deallocate( k1, k2, perm, tmpl )
+    endif
     do a = 1, nc2
-      f = bhead(a)
+      if ( zone_rank(ib) >= 0 ) then
+        if ( a > np ) exit
+        f = plist(a)
+      else
+        f = bhead(a)
+      endif
       do while ( f > 0 )
         if ( bzn(f) == ib ) then
           k = k + 1
-          CL%bown(k) = a; CL%bzone(k) = ib; CL%bsf(:,k) = bsacc(:,f)
+          if ( zone_rank(ib) >= 0 ) then
+            CL%bown(k) = pown(a)
+          else
+            CL%bown(k) = a
+          endif
+          CL%bzone(k) = ib; CL%bsf(:,k) = bsacc(:,f)
           CL%bxf(:,k) = bxacc(:,f)/barea(f); CL%bq(:,k) = bqacc(:,f)/barea(f); CL%bT(k) = bTacc(f)/barea(f)
           are = sqrt( sum(CL%bsf(:,k)**2) )
           if ( are < 1.0e-12_dp*barea(f) ) then
@@ -607,13 +716,29 @@ subroutine coarse_geometry(FL, CL, nc2)
           else
             n = CL%bsf(:,k)/are
           endif
-          CL%bdn(k) = max( dot_product( CL%bxf(:,k) - CL%xc(:,a), n ), 1.0e-3_dp*sqrt(sum((CL%bxf(:,k)-CL%xc(:,a))**2)), &
+          cc = CL%bown(k)
+          CL%bdn(k) = max( dot_product( CL%bxf(:,k) - CL%xc(:,cc), n ), 1.0e-3_dp*sqrt(sum((CL%bxf(:,k)-CL%xc(:,cc))**2)), &
                           1.0e-300_dp )
         endif
+        if ( zone_rank(ib) >= 0 ) exit       ! one face per list entry
         f = bnxt(f)
       enddo
     enddo
   enddo
+
+  ! Halo of the coarse level and the centres of the remote coarse cells
+  call level_halo( CL )
+  allocate( CL%bxn(3,nb) )
+  CL%bxn = CL%bxf
+  if ( CL%halo%n > 0 ) then
+    allocate( wx(3,nc2+nb) )
+    wx(:,1:nc2) = CL%xc
+    call halo_exchange( CL%halo, wx )
+    do k = 1, nb
+      if ( zone_rank(CL%bzone(k)) >= 0 ) CL%bxn(:,k) = wx(:,nc2+k)
+    enddo
+    deallocate( wx )
+  endif
 
 end subroutine
 

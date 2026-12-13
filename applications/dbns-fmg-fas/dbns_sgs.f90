@@ -64,7 +64,9 @@ subroutine compute_sgs_viscosity
   enddo
 
   ! Face values in the boundary positions: 0 at walls, owner value elsewhere
+  ! (process boundaries: the halo values are exchanged by dbns_residual together with the gradients)
   do ib = 1, numBoundaries
+    if ( bctype(ib) == 'process' ) cycle
     do i = 1, nfaces(ib)
       iface = startFace(ib) + i
       ijb = iBndValueStart(ib) + i

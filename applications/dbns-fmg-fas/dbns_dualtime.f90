@@ -59,6 +59,7 @@ use dbns_fields, only: con, con0, conk, con_nm1, gres, res, specrad, specrad_pc,
 use dbns_residual, only: compute_residual
 use dbns_turbulence, only: turb_stage, turb_new_step, turb_finish_step
 use dbns_lines, only: fine_lines, line_prepare, line_stage
+use mpi_module, only: par_sum, par_min, par_max
 
 implicit none
 
@@ -123,9 +124,9 @@ subroutine dual_step_setup(dt, a0, a1, a2)
   ! Unsteady preconditioning: the reference velocity is not allowed below L_ref/(pi dt)
   if ( lref <= 0.0_dp ) then
     if ( unsteady_lref < 0.0_dp ) then
-      lref = max( maxval(xc(1:numCells))-minval(xc(1:numCells)), &
-                  maxval(yc(1:numCells))-minval(yc(1:numCells)), &
-                  maxval(zc(1:numCells))-minval(zc(1:numCells)) )
+      lref = max( par_max(maxval(xc(1:numCells)))-par_min(minval(xc(1:numCells))), &
+                  par_max(maxval(yc(1:numCells)))-par_min(minval(yc(1:numCells))), &
+                  par_max(maxval(zc(1:numCells)))-par_min(minval(zc(1:numCells))) )
     else
       lref = unsteady_lref
     endif
@@ -179,6 +180,7 @@ end subroutine
 real(dp) function residual_norm(n, conv, g)
 !
 ! RMS over cells of the residual, each equation scaled by the cell state (den, den*c, den*E): dimensionless.
+! Global (all processes) in a parallel run.
 !
   implicit none
   integer,  intent(in) :: n
@@ -192,7 +194,7 @@ real(dp) function residual_norm(n, conv, g)
           - 0.5_dp*sum( conv(2:4,inp)**2 )/conv(1,inp)**2 ) )
     ssum = ssum + ( g(1,inp)/conv(1,inp) )**2 + sum( g(2:4,inp)**2 )/dsc**2 + ( g(5,inp)/conv(5,inp) )**2
   enddo
-  residual_norm = sqrt( ssum/max(n,1) )
+  residual_norm = sqrt( par_sum(ssum)/max(par_sum(n),1) )
 
 end function
 
@@ -251,7 +253,7 @@ subroutine pseudo_time_step(a0, a1, a2, dt, rnorm)
         endif
       enddo
       if ( .not. local_dtau ) then
-        dtau_min = minval( dtau )
+        dtau_min = par_min( minval( dtau ) )
         dtau = dtau_min
       endif
       ! Convergence measure: RMS of the unpreconditioned residual, each equation scaled by the cell state

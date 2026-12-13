@@ -24,6 +24,14 @@ program dbns
 !
 !   Usage (in a case directory with polyMesh/ and 0/U, 0/p, 0/T):
 !     dbns-fmg-fas <input.nml>
+!   Parallel (SPMD, domain decomposition with MPI; executable built with -DUSE_MPI, see Allmake):
+!     decomposeMesh <np>                          -> processor0..np-1/
+!     mpirun -np <np> dbns-fmg-fas-mpi <input.nml>
+!   Every process works on its subdomain in processorN/ (mesh, 0/, restart file, vtk/ pieces); the monitor file,
+!   the collected text output (vtk/<name>.dat, samples, wall data) and the ParaView files (vtk/dbns.pvd -> .pvtu) are
+!   written to the case directory. The parallel solution equals the serial one up to round-off on a single
+!   grid; with multigrid the agglomerates do not cross process boundaries (different coarse grids, same
+!   converged solution).
 !
 !   See examples/dbns/README.md, TECHNICAL_DESCRIPTION.md and QUICK_REFERENCE.md.
 !
@@ -45,6 +53,8 @@ use dbns_multigrid, only: mg_init, mg_steady_iteration, mg_advance_dual_step, mg
 use dbns_agglomeration, only: nlev
 use dbns_output
 use dbns_turbulence, only: turb_init
+use dbns_parallel, only: dbns_parallel_init
+use mpi_module, only: parallel_start, parallel_stop, par_any, par_max, wall_time, parallel, nproc, numCellsGlobal
 
 implicit none
 
@@ -52,12 +62,17 @@ integer :: itime, iwt
 real(dp) :: time, dt, dt_max
 logical :: write_now
 integer :: ilast_write
-real(dp) :: cpu0, cpu1
+real(dp) :: cpu0, cpu1, wall0, wall1
 integer :: ninner, istart
 real(dp) :: rnorm0, rnorm, rnorm_ref, rres
 logical :: steady, dual, converged, use_mg
 integer :: nfmg
 real(dp) :: cpu_fmg
+
+!
+! > MPI (parallel build): every process changes into its processor<rank>/ directory
+!
+call parallel_start
 
 !
 ! > Input, mesh, gradient matrices (no sparse matrix pattern: the limiters are face based)
@@ -69,6 +84,9 @@ write(*,'(a)') ' '
 call read_dbns_input
 
 call read_mesh
+
+! Process boundaries, halo cell centres (parallel run)
+call dbns_parallel_init
 
 gauss = .false.; lstsq = .false.; lstsq_qr = .false.; lstsq_dm = .false.; lstsq_fw = .false.; node_gauss = .false.
 limiter = 'none'
@@ -129,6 +147,7 @@ endif
 ilast_write = itime
 
 call cpu_time( cpu0 )
+wall0 = wall_time()
 
 ! Preliminary FMG stage (steady runs, not on restart)
 nfmg = 0
@@ -181,10 +200,11 @@ time_loop: do
   time = time + dt
   itime = itime + 1
 
-  if ( any( ieee_is_nan(con) ) ) then
+  if ( par_any( any( ieee_is_nan(con) ) ) ) then
     write(*,'(a,i0,a,es12.5)') '  dbns: NaN in the solution at step ', itime, ', t = ', time
     call update_primitive_fields
     call write_solution( itime, time )
+    call parallel_stop
     stop
   endif
 
@@ -226,6 +246,7 @@ time_loop: do
 enddo time_loop
 
 call cpu_time( cpu1 )
+wall1 = wall_time()
 
 if ( itime > istart ) then
   if ( steady .or. dual ) then
@@ -249,9 +270,19 @@ endif
 
 write(*,'(a)') ' '
 write(*,'(a,i0,a,es14.6)') '  dbns: finished, steps = ', itime, ', t = ', time
-write(*,'(a,f12.2,a,es11.4,a)') '  CPU time = ', cpu1-cpu0, ' s  (', (cpu1-cpu0)/max(itime-istart,1)/numCells*1e6, &
-                                ' us per cell per step)'
+if ( parallel ) then
+  ! slowest process; cost per cell and step summed over the processes
+  cpu1 = par_max( cpu1-cpu0 )
+  write(*,'(a,f12.2,a,es11.4,a)') '  CPU time = ', cpu1, ' s  (', cpu1*nproc/max(itime-istart,1)/numCellsGlobal*1e6, &
+                                  ' us per cell per step, all processes)'
+  write(*,'(a,f12.2,a,i0,a)') '  Wall time = ', wall1-wall0, ' s  (', nproc, ' processes)'
+else
+  write(*,'(a,f12.2,a,es11.4,a)') '  CPU time = ', cpu1-cpu0, ' s  (', (cpu1-cpu0)/max(itime-istart,1)/numCells*1e6, &
+                                  ' us per cell per step)'
+endif
 write(*,'(a)') ' '
+
+call parallel_stop
 
 contains
 
@@ -285,7 +316,7 @@ subroutine initialize_dbns
   enddo
 
   do inp = 1, numTotal
-    if ( p(inp) <= 0.0_dp .or. T(inp) <= 0.0_dp ) then
+    if ( p(inp) <= 0.0_dp .or. T(inp) <= 0.0_dp ) then  ! (process slots hold the owner value here)
       write(*,'(a,i0)') '  dbns: non-positive initial p or T at position ', inp
       stop
     endif

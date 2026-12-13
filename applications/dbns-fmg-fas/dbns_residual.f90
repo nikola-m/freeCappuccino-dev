@@ -19,6 +19,10 @@ module dbns_residual
 !     5. accumulates the face spectral radii (|u_n|+c+2 nu_eff/d)*|S| for the explicit time step.
 !   The result is the semi-discrete residual R(con), d(con)/dt = R/vol.
 !
+!   Parallel run (domain decomposition, module dbns_parallel): faces on 'process' boundaries are inner faces whose
+!   neighbour is the halo cell in the boundary slot; the halo primitives are exchanged in update_primitive_fields,
+!   the halo gradients (and the SGS eddy viscosity) during the inner-face loop (non-blocking exchange).
+!
 use types
 use geometry
 use gradients, only: grad, slope_limiter_face_based
@@ -28,6 +32,7 @@ use dbns_physics
 use dbns_fluxes, only: inviscid_flux
 use dbns_boundary, only: boundary_state
 use dbns_fields
+use dbns_parallel
 
 implicit none
 
@@ -54,6 +59,7 @@ subroutine update_primitive_fields
   enddo
 
   do ib = 1, numBoundaries
+    if ( is_process(ib) ) cycle
     do i = 1, nfaces(ib)
       iface = startFace(ib) + i
       ijp = owner(iface)
@@ -64,6 +70,9 @@ subroutine update_primitive_fields
       T(ijb) = temperature( qg(1), qg(5) )
     enddo
   enddo
+
+  ! Halo cells of the process boundaries
+  call exchange_primitives
 
 end subroutine
 
@@ -89,6 +98,8 @@ subroutine field_gradient(phi, dPhidxi, limiter)
     ijb = numCells + i
     phiw(ijb) = 0.5_dp*( phi(owner(iface)) + phi(ijb) )
   enddo
+  ! process faces: interpolated face value (Gauss) or halo value (LSQ), as for an inner face
+  call process_face_values( phi, phiw )
 
   call grad( phiw, dPhidxi, trim(gradient_scheme) )
 
@@ -110,7 +121,7 @@ subroutine pressure_damping
 ! (reconstruction close to first order).
 !
   implicit none
-  integer :: iface, i, ijp, ijn, ijb, inp
+  integer :: iface, i, ijp, ijn, ijb, inp, ib
   real(dp) :: r
 
   pdamp = 1.0_dp
@@ -121,15 +132,17 @@ subroutine pressure_damping
     pdamp(ijp) = min( pdamp(ijp), r )
     pdamp(ijn) = min( pdamp(ijn), r )
   enddo
-  if ( limiter_ghosts ) then
-    do i = 1, numBoundaryFaces
-      iface = numInnerFaces + i
+  do ib = 1, numBoundaries
+    ! process faces (halo cells) always, as inner faces
+    if ( .not. limiter_ghosts .and. .not. is_process(ib) ) cycle
+    do i = 1, nfaces(ib)
+      iface = startFace(ib) + i
       ijp = owner(iface)
-      ijb = numCells + i
+      ijb = iBndValueStart(ib) + i
       r = min( p(ijp), p(ijb) )/max( p(ijp), p(ijb), 1.0e-30_dp )
       pdamp(ijp) = min( pdamp(ijp), max( r, 0.0_dp ) )
     enddo
-  endif
+  enddo
 
   do inp = 1, numCells
     pdamp(inp) = pdamp(inp)**pressure_damping_power
@@ -149,8 +162,8 @@ subroutine compute_residual
 !
   implicit none
 
-  integer :: iface, ijp, ijn, ijb, ib, i
-  logical :: linear
+  integer :: iface, ijp, ijn, ijb, ib, i, k
+  logical :: linear, xsgs
   real(dp) :: qP(nvar), qN(nvar), qL(nvar), qR(nvar), flux(nvar), fvis(nvar)
   real(dp) :: smax, smax_pc, are, nu_eff, dist
 
@@ -180,6 +193,10 @@ subroutine compute_residual
     call field_gradient( T, dTdxi,  'none' )
     if ( sgs_model /= 'none' ) call compute_sgs_viscosity
   endif
+
+  ! Halo gradients (and SGS eddy viscosity): non-blocking exchange, completed after the inner faces
+  xsgs = ( viscous .and. sgs_model /= 'none' )
+  call exchange_gradients_start( linear, viscous, xsgs )
 
   res = 0.0_dp
   specrad = 0.0_dp
@@ -211,7 +228,7 @@ subroutine compute_residual
 
     if ( viscous ) then
       dist = sqrt( (xc(ijn)-xc(ijp))**2 + (yc(ijn)-yc(ijp))**2 + (zc(ijn)-zc(ijp))**2 )
-      call viscous_flux_inner( iface, ijp, ijn, fvis, nu_eff )
+      call viscous_flux_inner( iface, ijp, ijn, facint(iface), xc(ijn), yc(ijn), zc(ijn), fvis, nu_eff )
       flux = flux - fvis
       smax = smax + 2.0_dp*nu_eff/dist
       smax_pc = smax_pc + 2.0_dp*nu_eff/dist
@@ -227,10 +244,52 @@ subroutine compute_residual
 
   enddo
 
+  call exchange_gradients_finish( linear, viscous, xsgs )
+
   !
   ! > Boundary faces: the ghost state plays the role of the neighbour
   !
   do ib = 1, numBoundaries
+
+    if ( is_process(ib) ) then
+      !
+      ! > Process boundary: inner face with the halo cell ijb (centre xcb) as neighbour; only the own cell is updated
+      !
+      do i = 1, nfaces(ib)
+        iface = startFace(ib) + i
+        ijp = owner(iface)
+        ijb = iBndValueStart(ib) + i
+        k = ijb - numCells
+
+        qP = fields_to_prim(ijp)
+        qN = fields_to_prim(ijb)
+        if ( linear ) then
+          call reconstruct( ijp, qP, xf(iface), yf(iface), zf(iface), qL )
+          call reconstruct_from( ijb, xcb(k), ycb(k), zcb(k), qN, xf(iface), yf(iface), zf(iface), qR )
+        else
+          qL = qP
+          qR = qN
+        endif
+
+        call inviscid_flux( qL, qR, arx(iface), ary(iface), arz(iface), flux, smax, smax_pc )
+        mflux(iface) = flux(1)
+
+        are = sqrt( arx(iface)**2 + ary(iface)**2 + arz(iface)**2 )
+
+        if ( viscous ) then
+          dist = sqrt( (xcb(k)-xc(ijp))**2 + (ycb(k)-yc(ijp))**2 + (zcb(k)-zc(ijp))**2 )
+          call viscous_flux_inner( iface, ijp, ijb, fpro(k), xcb(k), ycb(k), zcb(k), fvis, nu_eff )
+          flux = flux - fvis
+          smax = smax + 2.0_dp*nu_eff/dist
+          smax_pc = smax_pc + 2.0_dp*nu_eff/dist
+        endif
+
+        res(:,ijp) = res(:,ijp) - flux
+        specrad(ijp) = specrad(ijp) + smax*are
+        specrad_pc(ijp) = specrad_pc(ijp) + smax_pc*are
+      enddo
+      cycle
+    endif
 
     do i = 1, nfaces(ib)
 
@@ -289,11 +348,26 @@ subroutine reconstruct(inp, q, xface, yface, zface, qf)
   real(dp), intent(in) :: q(nvar), xface, yface, zface
   real(dp), intent(out) :: qf(nvar)
 
+  call reconstruct_from( inp, xc(inp), yc(inp), zc(inp), q, xface, yface, zface, qf )
+
+end subroutine
+
+
+subroutine reconstruct_from(inp, xcen, ycen, zcen, q, xface, yface, zface, qf)
+!
+! Linear reconstruction with the limited gradients of position inp (a cell, or a halo cell in a boundary slot)
+! from the centre (xcen,ycen,zcen) to the point (xface,yface,zface).
+!
+  implicit none
+  integer, intent(in) :: inp
+  real(dp), intent(in) :: xcen, ycen, zcen, q(nvar), xface, yface, zface
+  real(dp), intent(out) :: qf(nvar)
+
   real(dp) :: dx, dy, dz
 
-  dx = xface - xc(inp)
-  dy = yface - yc(inp)
-  dz = zface - zc(inp)
+  dx = xface - xcen
+  dy = yface - ycen
+  dz = zface - zcen
 
   qf(1) = q(1) + dDendxi(1,inp)*dx + dDendxi(2,inp)*dy + dDendxi(3,inp)*dz
   qf(2) = q(2) + dUdxi(1,inp)*dx   + dUdxi(2,inp)*dy   + dUdxi(3,inp)*dz
@@ -336,19 +410,20 @@ subroutine stress_flux(mu, kc, gu, gv, gw, gT, uf, vf, wf, sx, sy, sz, fvis)
 end subroutine
 
 
-subroutine viscous_flux_inner(iface, ijp, ijn, fvis, nu_eff)
+subroutine viscous_flux_inner(iface, ijp, ijn, lam, xn, yn, zn, fvis, nu_eff)
 !
 ! Face gradient = interpolated cell gradients + correction along the line P-N:
 !   grad_f = grad_avg + [ (phi_N-phi_P)/|d| - grad_avg.e ] e,   e = d/|d|.
+! lam - interpolation factor of the face, (xn,yn,zn) - centre of N (ijn: a cell, or a halo cell slot).
 !
   implicit none
   integer, intent(in) :: iface, ijp, ijn
+  real(dp), intent(in) :: lam, xn, yn, zn
   real(dp), intent(out) :: fvis(nvar), nu_eff
 
-  real(dp) :: lam, e(3), dpn, gu(3), gv(3), gw(3), gT(3), uf, vf, wf, Tf, denf, mu, kc, mut
+  real(dp) :: e(3), dpn, gu(3), gv(3), gw(3), gT(3), uf, vf, wf, Tf, denf, mu, kc, mut
 
-  lam = facint(iface)
-  e = [ xc(ijn)-xc(ijp), yc(ijn)-yc(ijp), zc(ijn)-zc(ijp) ]
+  e = [ xn-xc(ijp), yn-yc(ijp), zn-zc(ijp) ]
   dpn = sqrt( sum(e**2) )
   e = e/dpn
 

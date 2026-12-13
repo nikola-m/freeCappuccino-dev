@@ -1,33 +1,20 @@
 !
 !***********************************************************************
 !
-  subroutine global_isum(i) 
+  subroutine global_isum(i)
 !
 !***********************************************************************
 !
-!   Estimates global sum among all processors of an integer variable.                    
+!   Global sum of an integer over all processes. Serial: unchanged.
 !
 !***********************************************************************
 !
-  use types
-  use mpi
+  use mpi_module, only: par_sum
 
   implicit none
 
-  integer :: i
+  integer, intent(inout) :: i
 
-  integer :: isum
-  integer :: ierr
-
-  call mpi_allreduce      &               
-   (i,                    & ! send buffer
-    isum,                 & ! recv buffer 
-    1,                    & ! length     
-    mpi_integer,          & ! datatype  
-    mpi_sum,              & ! operation 
-    mpi_comm_world,       & ! communicator            
-    ierr) 
-
-  i = isum
+  i = par_sum( i )
 
   end subroutine global_isum

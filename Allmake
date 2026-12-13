@@ -30,8 +30,27 @@ make execut=bin/cappuccino makefile_dir=src/cappuccino BUILD_DIR=build BIN_DIR=b
 # Make dbns explicit density-based compressible flow solver:
 make execut=bin/dbns makefile_dir=applications/dbns BUILD_DIR=build-dbns
 
-# Make dbns-fmg-fas, dbns with agglomeration multigrid (FAS / FMG-FAS):
+# Make dbns-fmg-fas, dbns with agglomeration multigrid (FAS / FMG-FAS) - single process version:
 make execut=bin/dbns-fmg-fas makefile_dir=applications/dbns-fmg-fas BUILD_DIR=build-dbns-fmg-fas
+#
+# ... and the MPI parallel version (domain decomposition, same sources compiled with -DUSE_MPI),
+# if an MPI Fortran compiler wrapper is available:
+if command -v mpif90 > /dev/null 2>&1; then
+  make execut=bin/dbns-fmg-fas-mpi makefile_dir=applications/dbns-fmg-fas BUILD_DIR=build-dbns-fmg-fas-mpi \
+       FC=mpif90 FPPFLAGS=-DUSE_MPI
+else
+  echo "Allmake: mpif90 not found - the MPI version bin/dbns-fmg-fas-mpi is not built"
+fi
+#
+# Make decomposeMesh: domain decomposition of a case into processorN/ subdomains for the MPI solvers
+# (METIS graph partitioning if libmetis is installed, recursive inertial bisection otherwise):
+if printf '#include <metis.h>\nint main(void){return METIS_NOPTIONS > 0 ? 0 : 1;}\n' | \
+   cc -x c - -lmetis -o /dev/null > /dev/null 2>&1; then
+  make execut=bin/decomposeMesh makefile_dir=applications/decomposeMesh BUILD_DIR=build-decomposeMesh \
+       FPPFLAGS=-DMETIS LDLIBS=-lmetis
+else
+  make execut=bin/decomposeMesh makefile_dir=applications/decomposeMesh BUILD_DIR=build-decomposeMesh
+fi
 #
 # Make elasticity: block-coupled finite volume solver for linear elasticity:
 make execut=bin/elasticity makefile_dir=applications/blockCoupledElasticity BUILD_DIR=build-elasticity

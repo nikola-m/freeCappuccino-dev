@@ -12,6 +12,21 @@ explicit schemes and `mg_levels = 1` run exactly as `dbns` (bit-identical result
 Case: `polyMesh/{points,faces,owner,neighbour,boundary,size,cells}`, `0/U`, `0/p`, `0/T`, namelist.
 `polyMesh/cells` (VTK cell type + 0-based node list per cell) is needed only for the VTU output.
 
+### Parallel (MPI, domain decomposition) - `dbns-fmg-fas` only
+```sh
+./Allmake                                          # also builds bin/dbns-fmg-fas-mpi (if mpif90 exists) and bin/decomposeMesh
+make execut=bin/dbns-fmg-fas-mpi makefile_dir=applications/dbns-fmg-fas BUILD_DIR=build-dbns-fmg-fas-mpi FC=mpif90 FPPFLAGS=-DUSE_MPI
+make execut=bin/decomposeMesh makefile_dir=applications/decomposeMesh BUILD_DIR=build-decomposeMesh FPPFLAGS=-DMETIS LDLIBS=-lmetis
+cd <case> && <repo>/bin/decomposeMesh 4 [metis|rib|rcb]        # -> processor0..3/{polyMesh,0}
+mpirun -np 4 <repo>/bin/dbns-fmg-fas-mpi [input.nml]            # same namelist, read from the case directory
+```
+Same sources as the serial binary (`-DUSE_MPI` selects MPI; the serial build contains no MPI calls and refuses a mesh with
+`process` patches). Each rank works in `processorN/` (rank > 0: stdout in `processorN/log`). Process boundaries: patches of type
+`process` (`procBoundary<p>to<q>`), non-blocking halo exchange. Output: `vtk/dbns_NNNNNN.pvtu` + `vtk/dbns.pvd` in the case
+(pieces in `processorN/vtk/`), `vtk/*.dat`, `sample_*.dat`, wall data and `monitor_dbns` collected in global cell/face order;
+restart files per process (restart with the same decomposition). Single grid / explicit: same result as serial to round-off;
+multigrid: agglomerates stay inside subdomains, so the cycles differ slightly from serial (same converged solution).
+
 ## Namelist `&dbns_input` (defaults in brackets)
 | group | parameter | meaning |
 |-------|-----------|---------|
@@ -66,6 +81,8 @@ For patches that take data, give the value as `Dirichlet` (uniform or nonuniform
 - `monitor_dbns`: step, t, dt, RMS of d(con)/dt (5 eqs), p min/max, max Mach, inner iterations, pseudo residual (dual: last/first;
   steady: residual / running maximum). Appended to on restart.
 - Run in separate directories for different settings (output names do not contain the case settings).
+- MPI run: `vtk/dbns_NNNNNN.pvtu` (+ `dbns.pvd`) in the case directory, pieces `processorN/vtk/dbns_NNNNNN.vtu` with the extra
+  cell field `process` (rank); the text outputs are written once, in global order; `restart_dbns` in every `processorN/`.
 
 ## Recipes
 ```

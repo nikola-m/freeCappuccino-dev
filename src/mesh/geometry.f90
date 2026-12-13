@@ -68,6 +68,11 @@ real(dp), dimension(:), allocatable :: Df              ! Diffusion geometric coe
 
 ! Geometry parameters defined for boundary faces
 
+! Point on the other side of a boundary face [numBoundaryFaces], used by the least-squares gradients: the face
+! centre, or, for a face on a 'process' boundary of a decomposed mesh (parallel run), the centre of the cell
+! across the face owned by the neighbouring process (halo cell; set by my_mpi_module:setup_process_connectivity).
+real(dp), dimension(:), allocatable :: xcb, ycb, zcb
+
 real(dp), dimension(:), allocatable :: srds,dns    ! srds = |are|/|dns|, dns = normal distance to cell center from face |dpn*face_normal|
 real(dp), dimension(:), allocatable :: srdw,dnw    ! srdw = |are|/|dnw|, dnw = normal distance to cell center from face |dpn*face_normal|
 
@@ -110,6 +115,13 @@ subroutine read_mesh
   if (nPer > 0) then ! we have periodic boundaries: map faces at opposite boundaries.
     call face_mapping
   endif
+
+  ! Point across each boundary face: the face centre (halo cell centres are set in a parallel run)
+  if ( allocated(xcb) ) deallocate( xcb, ycb, zcb )
+  allocate( xcb(numBoundaryFaces), ycb(numBoundaryFaces), zcb(numBoundaryFaces) )
+  xcb = xf(numInnerFaces+1:numFaces)
+  ycb = yf(numInnerFaces+1:numFaces)
+  zcb = zf(numInnerFaces+1:numFaces)
 
 
 end subroutine

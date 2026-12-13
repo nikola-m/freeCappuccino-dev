@@ -8,10 +8,13 @@ module dbns_walldist
 !   carry the bounding box of their triangles. Branch-and-bound search with the exact point-triangle
 !   distance (Ericson, Real-Time Collision Detection, sec. 5.1.5). Distances to face CENTRES are not good
 !   enough here: next to a wall the face is two orders of magnitude wider than the cell is high.
+!   Parallel run: the wall triangles of all subdomains are gathered on every process (the nearest wall may lie
+!   in another subdomain).
 !
 use types
 use geometry, only: numCells, numBoundaries, nfaces, startFace, bctype, node, nnodes, x, y, z, xc, yc, zc, &
                     wallDistance
+use mpi_module, only: allgather_real
 
 implicit none
 
@@ -32,35 +35,44 @@ contains
 
 subroutine compute_wall_distance
   implicit none
-  integer :: ib, i, k, iface, inp, n
+  integer :: ib, i, k, iface, inp, n, nloc, nglob
   real(dp) :: p(3), best
+  real(dp), allocatable :: tloc(:), tglob(:)
 
-  ntri = 0
+  nloc = 0
   do ib = 1, numBoundaries
     if ( bctype(ib) /= 'wall' ) cycle
     do i = 1, nfaces(ib)
-      ntri = ntri + nnodes(startFace(ib)+i) - 2
+      nloc = nloc + nnodes(startFace(ib)+i) - 2
     enddo
   enddo
-  if ( ntri == 0 ) then
-    write(*,'(a)') '  dbns: the turbulence model needs at least one wall patch'
-    stop
-  endif
 
-  allocate( tri(3,3,ntri), perm(ntri) )
+  allocate( tloc(max(9*nloc,1)) )
   n = 0
   do ib = 1, numBoundaries
     if ( bctype(ib) /= 'wall' ) cycle
     do i = 1, nfaces(ib)
       iface = startFace(ib) + i
       do k = 2, nnodes(iface)-1
+        tloc(9*n+1:9*n+3) = [ x(node(1,iface)),   y(node(1,iface)),   z(node(1,iface))   ]
+        tloc(9*n+4:9*n+6) = [ x(node(k,iface)),   y(node(k,iface)),   z(node(k,iface))   ]
+        tloc(9*n+7:9*n+9) = [ x(node(k+1,iface)), y(node(k+1,iface)), z(node(k+1,iface)) ]
         n = n + 1
-        tri(:,1,n) = [ x(node(1,iface)),   y(node(1,iface)),   z(node(1,iface))   ]
-        tri(:,2,n) = [ x(node(k,iface)),   y(node(k,iface)),   z(node(k,iface))   ]
-        tri(:,3,n) = [ x(node(k+1,iface)), y(node(k+1,iface)), z(node(k+1,iface)) ]
       enddo
     enddo
   enddo
+
+  ! wall triangles of all processes
+  call allgather_real( 9*nloc, tloc, nglob, tglob )
+  ntri = nglob/9
+  if ( ntri == 0 ) then
+    write(*,'(a)') '  dbns: the turbulence model needs at least one wall patch'
+    stop
+  endif
+
+  allocate( tri(3,3,ntri), perm(ntri) )
+  tri = reshape( tglob(1:9*ntri), [3,3,ntri] )
+  deallocate( tloc, tglob )
   do i = 1, ntri
     perm(i) = i
   enddo
