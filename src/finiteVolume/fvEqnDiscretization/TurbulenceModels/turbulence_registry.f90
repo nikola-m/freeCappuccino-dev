@@ -35,6 +35,8 @@ use sgs_one_equation_dynamic
 use DDES_k_omega_SST
 use IDDES_k_omega_SST
 use SAS_k_omega_SST
+use CA_k_omega_SST
+use FS_DES_k_omega_SST
 use k_eqn_eddy
 use spalart_allmaras
 use wale_sgs
@@ -166,6 +168,21 @@ subroutine select_turbulence_model
     case ('SAS_k_omega_sst')
       turb_update       => modify_viscosity_SAS_k_omega_sst
       turb_update_inlet => modify_viscosity_inlet_SAS_k_omega_sst
+      solveTKE = .true.;  solveOmega = .true.
+
+    case ('CA_DDES_k_omega_sst')
+      turb_update       => modify_viscosity_CA_DDES_k_omega_sst
+      turb_update_inlet => modify_viscosity_inlet_CA_k_omega_sst
+      solveTKE = .true.;  solveOmega = .true.
+
+    case ('CA_SAS_k_omega_sst')
+      turb_update       => modify_viscosity_CA_SAS_k_omega_sst
+      turb_update_inlet => modify_viscosity_inlet_CA_k_omega_sst
+      solveTKE = .true.;  solveOmega = .true.
+
+    case ('FS_DES_k_omega_sst')
+      turb_update       => modify_viscosity_FS_DES_k_omega_sst
+      turb_update_inlet => modify_viscosity_inlet_FS_DES_k_omega_sst
       solveTKE = .true.;  solveOmega = .true.
 
     case ('Spalart_Allmaras')

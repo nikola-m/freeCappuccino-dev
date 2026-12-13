@@ -45,6 +45,9 @@ STYLE = {'k_omega_sst': ('#257de0', '-'), 'Spalart_Allmaras': ('#f47230', '--'),
          'k_epsilon_zeta_f': ('#00b894', '-.'), 'easm_rumsey_gatski_komega': ('#f2a600', '-'),
          'ebrsm': ('#ee7fac', '--'), 'k_omega_earsm_wj': ('#008a17', '-.'),
          'k_epsilon_std_2lewt': ('#6a4ce2', '-'), 'k_epsilon_rlzb_2lewt': ('#ec4647', '--')}
+# colours of the hybrid models, matched on the label ('LABEL=dir' on the command line)
+LABEL_STYLE = {'SST': ('#257de0', '-'), 'DDES': ('#f47230', '--'), 'SAS': ('#00b894', '-.'), 'CA-DDES': ('#ee7fac', '--'),
+               'CA-SAS': ('#008a17', '-.'), 'FS-DES m1': ('#ec4647', '-'), 'FS-DES m2': ('#6a4ce2', '-')}
 SPARE = [('#257de0', ':'), ('#f47230', ':'), ('#00b894', ':'), ('#f2a600', ':'), ('#ee7fac', ':'), ('#008a17', ':'),
          ('#6a4ce2', ':'), ('#ec4647', ':')]
 
@@ -85,9 +88,12 @@ class Case:
         self.color, self.ls = STYLE.get(self.model, SPARE[index % len(SPARE)])
         if label and label != self.model:
             self.ls = SPARE[index % len(SPARE)][1] if index else self.ls
+        if label in LABEL_STYLE or label.split(' (')[0] in LABEL_STYLE:
+            self.color, self.ls = LABEL_STYLE.get(label, LABEL_STYLE.get(label.split(' (')[0]))
         X, Y = g['X'], g['Y']
         self.nu = float(g['nu'])
         nx, ny = int(g['nx']), int(g['ny'])
+        nz = int(g['nz']) if 'nz' in g.files else 1          # spanwise cells (3D case): fields are averaged over z
         steps = [int(d) for d in os.listdir(os.path.join(self.dir, 'vtk')) if d.isdigit()
                  and os.path.exists(os.path.join(self.dir, 'vtk', d, 'interior.vtu'))]
         if not steps:
@@ -95,6 +101,8 @@ class Case:
         self.step = max(steps)
         vtk = os.path.join(self.dir, 'vtk', str(self.step))
         a = read_vtk_arrays(os.path.join(vtk, 'interior.vtu'))
+        if nz > 1:       # cell index runs fastest in x, then y, then z
+            a = {k_: v.reshape(nz, -1, *v.shape[1:]).mean(axis=0) for k_, v in a.items()}
         shape = (ny, nx)
 
         def cent(q):
@@ -107,26 +115,41 @@ class Case:
         self.x = pad(cent(X), xw[0], xw[-1])
         self.y = pad(cent(Y), yw[0], yw[-1])
         zero = np.zeros(nx)
-        U = a['U'].reshape(ny, nx, 3)
+        # unsteady (hybrid / URANS) runs: use the time-averaged fields written by the statistics module
+        self.stat = 'uu_res' in a and 'Uavg' in a
+        U = (a['Uavg'] if self.stat else a['U']).reshape(ny, nx, 3)
         self.f = {'U': pad(U[:, :, 0], zero, zero), 'V': pad(U[:, :, 1], zero, zero)}
-        nut = (a['mueff'].reshape(shape) if 'mueff' in a else np.full(shape, self.nu)) - self.nu
+        mkey = 'mueffavg' if self.stat else 'mueff'
+        kkey = 'kmodavg' if self.stat else 'k'
+        nut = (a[mkey].reshape(shape) if mkey in a else np.full(shape, self.nu)) - self.nu
         nut = pad(nut, zero, zero)
-        has_k = 'k' in a and self.model != 'Spalart_Allmaras'
-        k = pad(a['k'].reshape(shape), zero, zero) if has_k else np.zeros_like(nut)
+        has_k = kkey in a and self.model != 'Spalart_Allmaras'
+        k = pad(a[kkey].reshape(shape), zero, zero) if has_k else np.zeros_like(nut)
+        res = {c: pad(a[c + '_res'].reshape(shape), zero, zero) if self.stat else 0.0 for c in ('uu', 'vv', 'ww', 'uv')}
         aij = {c: pad(a['a_' + c].reshape(shape), zero, zero) if 'a_' + c in a else 0.0 for c in ('xx', 'xy', 'yy')}
         ux, uy = self.gradient(self.f['U'])
         vx, vy = self.gradient(self.f['V'])
-        self.f['uv'] = -nut * (uy + vx) + k * aij['xy']
+        self.f['uv'] = -nut * (uy + vx) + k * aij['xy'] + res['uv']
+        self.f['nut'] = nut
+        if self.stat:
+            self.f['uvres'] = res['uv']
         if has_k:
-            self.f['k'] = k
-            self.f['uu'] = 2.0 / 3.0 * k - 2.0 * nut * ux + k * aij['xx']
-            self.f['vv'] = 2.0 / 3.0 * k - 2.0 * nut * vy + k * aij['yy']
+            self.f['uu'] = 2.0 / 3.0 * k - 2.0 * nut * ux + k * aij['xx'] + res['uu']
+            self.f['vv'] = 2.0 / 3.0 * k - 2.0 * nut * vy + k * aij['yy'] + res['vv']
+            if self.stat:
+                self.f['k'] = k + 0.5 * (res['uu'] + res['vv'] + res['ww'])
+                self.f['kres'] = 0.5 * (res['uu'] + res['vv'] + res['ww'])
+                self.f['kmod'] = k
+            else:
+                self.f['k'] = k
         if self.model == 'none':
             del self.f['uv']
 
         # lower wall: shear stress from the wall-face viscosity and the tangential velocity of the first cell
         wall = read_vtk_arrays(os.path.join(vtk, 'boundary', 'bottom.vtp'))
-        muw = wall.get('mueff', np.full(nx, self.nu))
+        if nz > 1:       # boundary faces are ordered by z layer, then x
+            wall = {k_: v.reshape(nz, -1, *v.shape[1:]).mean(axis=0) for k_, v in wall.items()}
+        muw = wall.get('mueff', np.full(nx, self.nu))     # instantaneous wall-face viscosity (mean not stored)
         tx, ty = X[0, 1:] - X[0, :-1], Y[0, 1:] - Y[0, :-1]
         tx, ty = tx / np.hypot(tx, ty), ty / np.hypot(tx, ty)
         dist = (self.x[1:-1] - xw[0]) * (-ty) + (self.y[1:-1] - yw[0]) * tx      # normal distance from the wall

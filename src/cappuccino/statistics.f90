@@ -4,11 +4,12 @@ module statistics
 ! used in urans-hybrid rans/les approach.
 use types
 
-integer :: n_sample,istat,ifreq
+integer :: n_sample = 0, istat, ifreq
 
 real(dp), dimension(:), allocatable :: u_aver,v_aver,w_aver
 real(dp), dimension(:), allocatable :: uu_aver,vv_aver,ww_aver, uv_aver,uw_aver,vw_aver
 real(dp), dimension(:), allocatable :: te_aver
+real(dp), dimension(:), allocatable :: vis_aver, tem_aver ! Time-averaged effective viscosity and modelled TKE
 real(dp), dimension(:), allocatable :: t_aver
 real(dp), dimension(:), allocatable :: ut_aver,vt_aver,wt_aver
 real(dp), dimension(:), allocatable :: tt_aver
@@ -37,6 +38,15 @@ subroutine calc_statistics
   real(dp) :: n_1n, nr
 
 
+  ! Skip spin-up period
+  if ( itime - itimes + 1 <= stats_start ) return
+
+  if ( .not. allocated(vis_aver) ) then
+    allocate( vis_aver(numCells), tem_aver(numCells) )
+    vis_aver = 0.0_dp
+    tem_aver = 0.0_dp
+  endif
+
   n_sample = n_sample+1
 
   n_1n = dble(n_sample-1)/ dble(n_sample)
@@ -53,6 +63,10 @@ subroutine calc_statistics
 
 
     if(lturb) then
+
+      ! Running means of effective viscosity and modelled TKE (for total-stress evaluation)
+      vis_aver(inp) = vis_aver(inp) * n_1n + vis(inp) * nr
+      tem_aver(inp) = tem_aver(inp) * n_1n + te(inp) * nr
 
       ! Reynolds stress components
       uu_aver(inp) = uu_aver(inp)+(u(inp)-u_aver(inp))**2

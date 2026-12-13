@@ -98,3 +98,26 @@ visible recirculation, so compare `streamlines.png` and `wall.png` too.
   extrapolates are never updated either).
 * `ASIMPLE = T` and `COUPLED = T` also run this case. For the coupled solver use `urfU` = 0.8 with `cpl_tolRel = 0.001`
   when starting from scratch (with the default 0.05 the k equation blows up at start-up).
+
+## Unsteady runs: URANS and hybrid RANS-LES models (SST family)
+
+`mkhybrid.py` turns a converged steady case of `mkcase.py` into an unsteady one (BDF2, restart from the steady solution,
+`stats_start` steps of spin-up before the time averages start):
+
+    python3 mkcase.py sst --model k_omega_sst                       # steady baseline, run it with ./run
+    python3 mkhybrid.py sst ddes --model DDES_k_omega_sst --dt 0.02 --tspin 30 --tavg 90
+    python3 mkhybrid.py sst fsdes --model FS_DES_k_omega_sst --fsmode 1      # mode 2: --fsmode 2 (env FS_MODE)
+
+Models: `k_omega_sst` (URANS), `DDES_k_omega_sst`, `IDDES_k_omega_sst`, `SAS_k_omega_sst`, `CA_DDES_k_omega_sst`,
+`CA_SAS_k_omega_sst`, `FS_DES_k_omega_sst`. The statistics module writes `Uavg`, `uu_res`, `vv_res`, `ww_res`, `uv_res`
+(resolved Reynolds stresses), `mueffavg` and `kmodavg` (mean modelled k) to the VTK output; `plot_profiles.py` then plots time-averaged
+mean flow and total (resolved + modelled) stresses, and `hill_diag.py` prints shear-layer diagnostics (eddy viscosity relative to the
+steady solution, resolved fraction of the stress). `FS_DUMP=1` makes the FS-DES model write `fsdes_dump.txt` (the trigger fields).
+
+Three-dimensional variant: `mkcase.py <dir> --nx 64 --ny 72 --nz 12 --lz 1.5 --d1 5e-4 --stretch 1.12,10,1.3` makes a
+spanwise-periodic mesh (patches `front`/`back`; the case is then homogeneous in z and the plot scripts average over z).
+A hybrid run started from a spanwise-uniform steady solution stays two-dimensional; `perturb_restart.py <dir> --amp 0.05` adds random noise to the restart file.
+
+Notes from the runs on the one-cell-deep mesh (dt 0.02, 4 outer iterations, 6000 steps): SAS and CA-SAS stay steady (reattachment 7.75),
+FS-DES mode 1 runs but the mean flow is worse than steady SST, DDES, CA-DDES and FS-DES mode 2 diverge (t = 107, 79, 95). The DES filter
+width is the maximum edge including the empty planes, i.e. 0.1 h here. See the paper draft for the analysis (modelled-stress depletion).

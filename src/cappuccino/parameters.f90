@@ -36,6 +36,7 @@ module parameters
   integer :: numstep            ! Total number of timesteps
   integer :: itime,itimes, itimee  ! Current timestep value, first and last timestep value in the current simulation
   integer :: nzapis    ! After how many timesteps we write backup and output files
+  integer :: stats_start = 0 ! Time steps (counted from start of the run) to skip before accumulating statistics (spin-up)
   integer :: maxit     ! Maximum number of iterations in timestep, also max. number of iterations for SIMPLE iteration
   real(dp) :: timestep ! Timestep size
   real(dp) :: time     ! Total elapsed time

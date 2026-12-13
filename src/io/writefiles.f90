@@ -173,6 +173,21 @@ subroutine writefiles
 
   if( lturb .or. calcVis ) call vtu_write_XML_scalar_field ( output_unit, 'mueff', vis )
 
+  ! Time-averaged resolved Reynolds stresses and modelled quantities (hybrid/URANS statistics)
+  if( ltransient .and. lturb .and. n_sample > 1 .and. allocated(vis_aver) ) then
+    block
+      real(dp), dimension(numCells) :: tmp
+      real(dp) :: rn
+      rn = 1.0_dp / dble(n_sample)
+      tmp = uu_aver*rn ; call vtu_write_XML_scalar_field ( output_unit, 'uu_res', tmp )
+      tmp = vv_aver*rn ; call vtu_write_XML_scalar_field ( output_unit, 'vv_res', tmp )
+      tmp = ww_aver*rn ; call vtu_write_XML_scalar_field ( output_unit, 'ww_res', tmp )
+      tmp = uv_aver*rn ; call vtu_write_XML_scalar_field ( output_unit, 'uv_res', tmp )
+      call vtu_write_XML_scalar_field ( output_unit, 'mueffavg', vis_aver )
+      call vtu_write_XML_scalar_field ( output_unit, 'kmodavg', tem_aver )
+    end block
+  endif
+
   if( solveTKE ) call vtu_write_XML_scalar_field ( output_unit, 'k', te )
 
   if( solveEpsilon ) call vtu_write_XML_scalar_field ( output_unit, 'epsilon', ed )

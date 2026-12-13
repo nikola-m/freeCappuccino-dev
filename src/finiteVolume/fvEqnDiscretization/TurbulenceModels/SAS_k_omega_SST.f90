@@ -13,7 +13,9 @@ module SAS_k_omega_SST
 ! length scale in the model; in steady, attached flow Q_SAS is small and the model is SST. The grid enters only as a lower limit
 ! of L_vK.
 !
-!   Q_SAS = max( rho zeta2 kappa S^2 (L/L_vK) - C (2 rho k / sigma_phi) max( |grad omega|^2/omega^2, |grad k|^2/k^2 ), 0 )
+!   Q_SAS = max( rho zeta2 kappa S^2 (L/L_vK)^2 - C (2 rho k / sigma_phi) max( |grad omega|^2/omega^2, |grad k|^2/k^2 ), 0 )
+!   (The quadratic length-scale ratio is the latest version of the model, Egorov et al. 2010, and the default of the SAS model
+!   in commercial codes; the first power of the original Menter & Egorov 2010 formulation was used in an earlier revision.)
 !   L_vK  = max( kappa |U'|/|U''|, C_s sqrt( kappa zeta2 / (beta/beta* - alpha) ) Delta ),  Delta = V^(1/3)
 !
 ! Reference:
@@ -112,7 +114,7 @@ subroutine sas_source
     lscale = sqrt(k)/(sst_cmu25*w)
     lvk = max( cappa*upr/(upp+small), lvkmin*delta(inp) )
 
-    q1 = den(inp)*zeta2*cappa*upr**2*lscale/lvk
+    q1 = den(inp)*zeta2*cappa*upr**2*(lscale/lvk)**2
     q2 = Csas*2.0_dp*den(inp)*k/sigma_phi * max( sum(dEDdxi(:,inp)**2)/w**2, sum(dTEdxi(:,inp)**2)/k**2 )
 
     qsas(inp) = max( q1 - q2, 0.0_dp )

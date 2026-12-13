@@ -349,6 +349,10 @@ subroutine create_fields
       allocate(vw_aver(numCells),stat=ierr) 
         if(ierr /= 0)write(*,*)"allocation error: vw_aver" 
 
+      u_aver = 0.0_dp; v_aver = 0.0_dp; w_aver = 0.0_dp
+      uu_aver = 0.0_dp; vv_aver = 0.0_dp; ww_aver = 0.0_dp
+      uv_aver = 0.0_dp; uw_aver = 0.0_dp; vw_aver = 0.0_dp
+
     endif
 
     ! Reynolds stress anisotropy for EARSM models

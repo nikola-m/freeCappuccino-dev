@@ -289,6 +289,7 @@ subroutine read_input_file
         numstep, &            ! Total number of timesteps or (SIMPLE steps if steady case).                   
         timestep, &           ! Timestep size  - also known as dt. 
         nzapis, &             ! Program writes output files every NZAPIS timesteps.
+        stats_start, &        ! Number of initial timesteps (spin-up) excluded from time-averaged statistics.
         maxit, &              ! Number of SIMPLE/PISO iterations in every timestep (SIMPLE steps if steady case and numstep=1).
         CoNumFix, &           !Co  |Adaptive timestep size based on target Courant number, True/False.
         CoNumFixValue,&       !Co  |If CoNumFix=True then set target maximum Courant number here.

@@ -37,6 +37,7 @@ def _load_common():
 
 RE = 10595.0
 DZ = 0.1
+PATCHES = ('in', 'out', 'bottom', 'top', 'frontAndBack')   # 3D: front, back
 
 # name: (fields in 0/, low-Re mesh?, scalar settings {slot: (urf, gds)}, omega definition)
 MODELS = {
@@ -61,6 +62,7 @@ MODELS = {
 # under-relaxation of velocity and pressure, where the default (0.7, 0.3) is not stable
 URF_UP = {'k_epsilon_zeta_f': (0.5, 0.2)}
 # default maximum number of iterations, where 20000 is not enough
+NZ = 1
 NUMSTEP = {'k_epsilon_zeta_f': 40000}
 
 
@@ -85,11 +87,60 @@ def build(case, nx, ny, d1, stretch):
     return X, Y, q, info
 
 
+def build3d(case, nx, ny, d1, stretch, nz, lz):
+    """Spanwise-periodic 3D variant: nz layers of thickness lz/nz, patches in/out (x), bottom/top, front/back (z)."""
+    com = _load_common()
+    X, Y, q = hillgrid.generate(nx, ny, d1, **stretch)
+    if q['min_area'] <= 0.0:
+        sys.exit('mkcase: the grid has inverted cells')
+    nid = lambda i, j, k: 1 + i + (nx + 1) * (j + (ny + 1) * k)
+    cid = lambda i, j, k: 1 + i + nx * (j + ny * k)
+    pts = [(float(X[j, i]), float(Y[j, i]), lz * k / nz) for k in range(nz + 1) for j in range(ny + 1) for i in range(nx + 1)]
+    inner = []
+    for k in range(nz):
+        for j in range(ny):
+            for i in range(1, nx):
+                inner.append((cid(i - 1, j, k), cid(i, j, k), [nid(i, j, k), nid(i, j + 1, k), nid(i, j + 1, k + 1), nid(i, j, k + 1)]))
+        for j in range(1, ny):
+            for i in range(nx):
+                inner.append((cid(i, j - 1, k), cid(i, j, k), [nid(i, j, k), nid(i, j, k + 1), nid(i + 1, j, k + 1), nid(i + 1, j, k)]))
+    for k in range(1, nz):
+        for j in range(ny):
+            for i in range(nx):
+                inner.append((cid(i, j, k - 1), cid(i, j, k), [nid(i, j, k), nid(i + 1, j, k), nid(i + 1, j + 1, k), nid(i, j + 1, k)]))
+    inner.sort(key=lambda t: (t[0], t[1]))
+    bnd = {'left': [], 'right': [], 'bottom': [], 'top': [], 'front': [], 'back': []}
+    for k in range(nz):
+        for j in range(ny):
+            bnd['left'].append((cid(0, j, k), [nid(0, j, k), nid(0, j, k + 1), nid(0, j + 1, k + 1), nid(0, j + 1, k)]))
+            bnd['right'].append((cid(nx - 1, j, k), [nid(nx, j, k), nid(nx, j + 1, k), nid(nx, j + 1, k + 1), nid(nx, j, k + 1)]))
+    for k in range(nz):
+        for i in range(nx):
+            bnd['bottom'].append((cid(i, 0, k), [nid(i, 0, k), nid(i + 1, 0, k), nid(i + 1, 0, k + 1), nid(i, 0, k + 1)]))
+            bnd['top'].append((cid(i, ny - 1, k), [nid(i, ny, k), nid(i, ny, k + 1), nid(i + 1, ny, k + 1), nid(i + 1, ny, k)]))
+    for j in range(ny):
+        for i in range(nx):
+            bnd['front'].append((cid(i, j, 0), [nid(i, j, 0), nid(i, j + 1, 0), nid(i + 1, j + 1, 0), nid(i + 1, j, 0)]))
+            bnd['back'].append((cid(i, j, nz - 1), [nid(i, j, nz), nid(i + 1, j, nz), nid(i + 1, j + 1, nz), nid(i, j + 1, nz)]))
+    mesh = dict(nx=nx, ny=ny, pts=pts, inner=inner, bnd=bnd)
+    patches = [('in', 'empty', 'left'), ('out', 'periodic', 'right'), ('bottom', 'wall', 'bottom'), ('top', 'wall', 'top'),
+               ('front', 'empty', 'front'), ('back', 'periodic', 'back')]
+    info = com.write_native(case, mesh, patches)
+    path = os.path.join(case, 'polyMesh', 'boundary')
+    lines = open(path).read().split('\n')
+    twin = {'out': 'in', 'back': 'front'}
+    start = {l.split()[0]: l.split()[3] for l in lines if l.strip() and not l.startswith('#')}
+    lines = [l + ' ' + start[twin[l.split()[0]]] if l.strip() and l.split()[0] in twin else l for l in lines]
+    with open(path, 'w') as f:
+        f.write('\n'.join(lines))
+    return X, Y, q, info
+
+
 def write_field(case, name, internal, wall):
     """wall: None = zero gradient at the walls, otherwise the Dirichlet value."""
     with open(os.path.join(case, '0', name), 'w') as f:
         f.write('internalField\n  uniform\n    %.8g\nboundaryField\n' % internal)
-        for patch in ('in', 'out', 'bottom', 'top', 'frontAndBack'):
+        for patch in PATCHES:
             if wall is not None and patch in ('bottom', 'top'):
                 f.write('%s\n  Dirichlet\n    uniform\n      %.8g\n' % (patch, wall))
             else:
@@ -156,7 +207,7 @@ def write_case_files(case, model, X, Y, numstep, tol, wallfunction):
 
     os.makedirs(os.path.join(case, '0'), exist_ok=True)
     com.write_U(case, (magUbar, 0.0, 0.0), [('in', None), ('out', None), ('bottom', (0, 0, 0)),
-                                           ('top', (0, 0, 0)), ('frontAndBack', None)])
+                                           ('top', (0, 0, 0))] + [(p_, None) for p_ in PATCHES[4:]])
     # initial turbulence: k = 0.01 U_b^2, nu_t/nu = 50
     k0, ratio = 0.01, 50.0
     eps0 = 0.09 * k0 ** 2 / (ratio * nu)
@@ -183,7 +234,7 @@ def write_case_files(case, model, X, Y, numstep, tol, wallfunction):
         f.write('#!/bin/sh\n# CAPPUCCINO may hold the path of the executable\n'
                 '${CAPPUCCINO:-cappuccino} input.nml monitor restart\n')
     os.chmod(run, 0o755)
-    np.savez(os.path.join(case, 'grid.npz'), X=X, Y=Y, nx=nx, ny=ny, nu=nu, model=model, magUbar=magUbar, dz=DZ)
+    np.savez(os.path.join(case, 'grid.npz'), X=X, Y=Y, nx=nx, ny=ny, nu=nu, model=model, magUbar=magUbar, dz=DZ, nz=NZ)
     return magUbar
 
 
@@ -197,6 +248,9 @@ def main():
     ap.add_argument('--wallfunction', action='store_true', help='coarse wall mesh for high-Re models')
     ap.add_argument('--numstep', type=int, default=None, help='maximum number of SIMPLE iterations, default 20000')
     ap.add_argument('--tol', type=float, default=5e-9, help='momentum residual (not normalised) at which the run stops')
+    ap.add_argument('--nz', type=int, default=1, help='cells in the spanwise direction (>1: spanwise-periodic 3D case)')
+    ap.add_argument('--lz', type=float, default=2.0, help='spanwise extent in h for --nz > 1')
+    ap.add_argument('--stretch', default=None, help="wall-normal growth 'r_in,n_in,r_out' (default 1.08,12,1.15)")
     ap.add_argument('--list', action='store_true')
     a = ap.parse_args()
     if a.list:
@@ -214,9 +268,18 @@ def main():
     ny = a.ny or (44 if a.wallfunction else 150)
     d1 = a.d1 or (0.08 if a.wallfunction else 2.5e-4)
     stretch = dict(r_in=1.02, n_in=4, r_out=1.12) if a.wallfunction else {}
+    if a.stretch:
+        r_in, n_in, r_out = a.stretch.split(',')
+        stretch = dict(r_in=float(r_in), n_in=int(n_in), r_out=float(r_out))
 
     os.makedirs(os.path.join(a.dir, 'vtk', 'mesh'), exist_ok=True)
-    X, Y, q, info = build(a.dir, nx, ny, d1, stretch)
+    global PATCHES, NZ
+    if a.nz > 1:
+        PATCHES = ('in', 'out', 'bottom', 'top', 'front', 'back')
+        NZ = a.nz
+        X, Y, q, info = build3d(a.dir, nx, ny, d1, stretch, a.nz, a.lz)
+    else:
+        X, Y, q, info = build(a.dir, nx, ny, d1, stretch)
     magUbar = write_case_files(a.dir, a.model, X, Y, a.numstep or NUMSTEP.get(a.model, 20000), a.tol,
                                a.wallfunction)
     hillgrid.plot(X, Y, os.path.join(a.dir, 'grid.png'))
