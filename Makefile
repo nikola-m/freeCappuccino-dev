@@ -45,7 +45,8 @@ FC = gfortran
 # add -DLAPACK to define Lapack library flag;
 # The -cpp flag is here because of C style preprocessor directives.
 #LDFLAGS = -O3 -cpp -DLAPACK -DLIS -Wall
-LDFLAGS = -O3 -cpp -Wall -J$(BUILD_DIR) -I$(BUILD_DIR)
+FPPFLAGS =
+LDFLAGS = -O3 -cpp -Wall $(FPPFLAGS) -J$(BUILD_DIR) -I$(BUILD_DIR)
 
 # Lapack is used for LSTSQ_QR gradients, LIS may be used for linear systems.
 # If you don't use either LAPACK or LIS don't link these libraries below.
