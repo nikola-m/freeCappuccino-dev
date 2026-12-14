@@ -80,6 +80,8 @@ module coupled_pU
   use sparse_matrix
   use variables
   use hemodynamic_inflow, only: split_active, outflow_split
+  use porous_media, only: porous, por_coupled_block, por_rc_face, por_Dcell, por_face_pressure, &
+                          por_bnd_offset
   use velocity, only: calcuvw_assemble, updateVelocityAtBoundary, urfU
   use nablap, only: gradp_and_sources, pscheme
   use allspeeds
@@ -374,6 +376,7 @@ subroutine calc_coupled_pU
   real(dp) :: res0, resf, r4(4), rsum(4)
   real(dp) :: ui, vi, wi
   real(dp) :: capv, Evv, rhou, Cu, rhoc, Mf2, beta, Cc, rb, Cb, vnb, dp_new, cf2, dtau, cflnow
+  real(dp) :: wpn, cpf
   logical :: rebuild, need_pin
 
   if ( first_call ) call setup_coupled
@@ -433,6 +436,9 @@ subroutine calc_coupled_pU
 
   enddo
 
+  ! Porous zones: off-diagonal parts of the resistance tensor, implicit in the 3x3 velocity blocks.
+  if ( porous ) call por_coupled_block( bval )
+
   !
   ! 2. Inner faces: implicit pressure gradient in momentum, Rhie-Chow mass flux in continuity
   !
@@ -448,28 +454,43 @@ subroutine calc_coupled_pU
     k1 = icell_jcell_csr_index(i)    ! (P,N)
     k2 = jcell_icell_csr_index(i)    ! (N,P)
 
-    ! --- Momentum: + sum_f p_f S_f  on owner,  - sum_f p_f S_f on neighbour
-    bval(1,4,diag(ijp)) = bval(1,4,diag(ijp)) + (1.0_dp-lam)*sx
-    bval(2,4,diag(ijp)) = bval(2,4,diag(ijp)) + (1.0_dp-lam)*sy
-    bval(3,4,diag(ijp)) = bval(3,4,diag(ijp)) + (1.0_dp-lam)*sz
+    ! --- Momentum: + sum_f p_f S_f  on owner,  - sum_f p_f S_f on neighbour,  p_f = (1-wpn) p_P + wpn p_N + cpf
+    !     (linear interpolation; body force weighted at faces of porous cells, cpf lagged)
+    wpn = lam
+    cpf = 0.0_dp
+    if ( porous ) then
+      if ( icT(i) == 0 ) then
+        if ( por_face_pressure( ijp, ijn, icF(i), wpn, cpf ) ) then
+          rhsb(1,ijp) = rhsb(1,ijp) - cpf*sx;  rhsb(2,ijp) = rhsb(2,ijp) - cpf*sy;  rhsb(3,ijp) = rhsb(3,ijp) - cpf*sz
+          rhsb(1,ijn) = rhsb(1,ijn) + cpf*sx;  rhsb(2,ijn) = rhsb(2,ijn) + cpf*sy;  rhsb(3,ijn) = rhsb(3,ijn) + cpf*sz
+        endif
+      endif
+    endif
 
-    bval(1,4,k1) = bval(1,4,k1) + lam*sx
-    bval(2,4,k1) = bval(2,4,k1) + lam*sy
-    bval(3,4,k1) = bval(3,4,k1) + lam*sz
+    bval(1,4,diag(ijp)) = bval(1,4,diag(ijp)) + (1.0_dp-wpn)*sx
+    bval(2,4,diag(ijp)) = bval(2,4,diag(ijp)) + (1.0_dp-wpn)*sy
+    bval(3,4,diag(ijp)) = bval(3,4,diag(ijp)) + (1.0_dp-wpn)*sz
 
-    bval(1,4,diag(ijn)) = bval(1,4,diag(ijn)) - lam*sx
-    bval(2,4,diag(ijn)) = bval(2,4,diag(ijn)) - lam*sy
-    bval(3,4,diag(ijn)) = bval(3,4,diag(ijn)) - lam*sz
+    bval(1,4,k1) = bval(1,4,k1) + wpn*sx
+    bval(2,4,k1) = bval(2,4,k1) + wpn*sy
+    bval(3,4,k1) = bval(3,4,k1) + wpn*sz
 
-    bval(1,4,k2) = bval(1,4,k2) - (1.0_dp-lam)*sx
-    bval(2,4,k2) = bval(2,4,k2) - (1.0_dp-lam)*sy
-    bval(3,4,k2) = bval(3,4,k2) - (1.0_dp-lam)*sz
+    bval(1,4,diag(ijn)) = bval(1,4,diag(ijn)) - wpn*sx
+    bval(2,4,diag(ijn)) = bval(2,4,diag(ijn)) - wpn*sy
+    bval(3,4,diag(ijn)) = bval(3,4,diag(ijn)) - wpn*sz
+
+    bval(1,4,k2) = bval(1,4,k2) - (1.0_dp-wpn)*sx
+    bval(2,4,k2) = bval(2,4,k2) - (1.0_dp-wpn)*sy
+    bval(3,4,k2) = bval(3,4,k2) - (1.0_dp-wpn)*sz
 
     ! --- Continuity
     Dpu  = lam*vol(ijn)*apu(ijn) + (1.0_dp-lam)*vol(ijp)*apu(ijp)
 
     ! Interpolated pressure gradient projected on the cell-centre distance vector (+ non-orthogonal terms)
     gdotd = rc_gradient_term( i )
+
+    ! Porous zones: direction aware Rhie-Chow coefficient at faces of porous cells
+    if ( porous ) call por_rc_face( ijp, ijn, lam, sx, sy, sz, Dpu )
 
     if ( .not. compressible ) then
       dene = den(ijp)*(1.0_dp-lam) + den(ijn)*lam
@@ -590,7 +611,12 @@ subroutine calc_coupled_pU
         bval(2,4,kd) = bval(2,4,kd) + sy
         bval(3,4,kd) = bval(3,4,kd) + sz
 
-        if ( bctype(ib) == 'wall' ) then
+        if ( por_bnd_offset( ib, iface, ijp, extrap ) ) then
+          ! Porous cell: p_b = p_P + d_P f_P.m, the resistance force normal to the boundary (lagged)
+          rhsb(1,ijp) = rhsb(1,ijp) - extrap*sx
+          rhsb(2,ijp) = rhsb(2,ijp) - extrap*sy
+          rhsb(3,ijp) = rhsb(3,ijp) - extrap*sz
+        elseif ( bctype(ib) == 'wall' ) then
           extrap = dPdxi(1,ijp)*dx + dPdxi(2,ijp)*dy + dPdxi(3,ijp)*dz
           rhsb(1,ijp) = rhsb(1,ijp) - extrap*sx
           rhsb(2,ijp) = rhsb(2,ijp) - extrap*sy
@@ -643,7 +669,7 @@ subroutine calc_coupled_pU
 
         are2 = sx*sx+sy*sy+sz*sz
         sdb  = sx*dx+sy*dy+sz*dz
-        capb = -rb*vol(ijp)*apu(ijp)*are2/sdb     ! < 0
+        capb = -rb*por_Dcell(ijp,sx,sy,sz)*are2/sdb     ! < 0  (por_Dcell = vol*apu outside of porous zones)
 
         extrap = dPdxi(1,ijp)*dx + dPdxi(2,ijp)*dy + dPdxi(3,ijp)*dz
         Eb(iface-numInnerFaces) = capb*( p(ijb) - extrap )          ! known part of the flux, no p_P, no u_P
@@ -719,9 +745,10 @@ subroutine calc_coupled_pU
     r4 = rhsb(:,inp)
     do k = ia(inp), ia(inp+1)-1
       ijn = ja(k)
-      r4(1) = r4(1) - ( bval(1,1,k)*u(ijn) + bval(1,4,k)*p(ijn) )
-      r4(2) = r4(2) - ( bval(2,2,k)*v(ijn) + bval(2,4,k)*p(ijn) )
-      r4(3) = r4(3) - ( bval(3,3,k)*w(ijn) + bval(3,4,k)*p(ijn) )
+      ! full velocity block: off-diagonal (u,v,w) couplings, e.g. anisotropic porous resistance, are part of the system
+      r4(1) = r4(1) - ( bval(1,1,k)*u(ijn) + bval(1,2,k)*v(ijn) + bval(1,3,k)*w(ijn) + bval(1,4,k)*p(ijn) )
+      r4(2) = r4(2) - ( bval(2,1,k)*u(ijn) + bval(2,2,k)*v(ijn) + bval(2,3,k)*w(ijn) + bval(2,4,k)*p(ijn) )
+      r4(3) = r4(3) - ( bval(3,1,k)*u(ijn) + bval(3,2,k)*v(ijn) + bval(3,3,k)*w(ijn) + bval(3,4,k)*p(ijn) )
       r4(4) = r4(4) - ( bval(4,1,k)*u(ijn) + bval(4,2,k)*v(ijn) + bval(4,3,k)*w(ijn) + bval(4,4,k)*p(ijn) )
     enddo
     rsum = rsum + abs(r4)
@@ -792,6 +819,7 @@ subroutine calc_coupled_pU
     sx = arx(iface); sy = ary(iface); sz = arz(iface)
 
     Dpu  = lam*vol(ijn)*apu(ijn) + (1.0_dp-lam)*vol(ijp)*apu(ijp)
+    if ( porous ) call por_rc_face( ijp, ijn, lam, sx, sy, sz, Dpu )
 
     ui = u(ijp) + lam*(u(ijn)-u(ijp))
     vi = v(ijp) + lam*(v(ijn)-v(ijp))
@@ -849,13 +877,13 @@ subroutine calc_coupled_pU
         else
           rb = den(ijp)
         endif
-        capb = -rb*vol(ijp)*apu(ijp)*(sx*sx+sy*sy+sz*sz)/(sx*dx+sy*dy+sz*dz)
+        capb = -rb*por_Dcell(ijp,sx,sy,sz)*(sx*sx+sy*sy+sz*sz)/(sx*dx+sy*dy+sz*dz)
         flmass(iface) = rb*( u(ijp)*sx + v(ijp)*sy + w(ijp)*sz ) - capb*p(ijp) + Eb(iface-numInnerFaces)
 
         ! Velocity at the boundary face consistent with the flux (needed by momentum convection/diffusion terms):
         ! U_b = U_P - S (Vol/ap)/(S.d) [ p_b - p_P - grad p . d ]
         dpbx = ( p(ijb) - p(ijp) - ( dPdxi(1,ijp)*dx + dPdxi(2,ijp)*dy + dPdxi(3,ijp)*dz ) ) &
-               * vol(ijp)*apu(ijp)/(sx*dx+sy*dy+sz*dz)
+               * por_Dcell(ijp,sx,sy,sz)/(sx*dx+sy*dy+sz*dz)
         u(ijb) = u(ijp) - sx*dpbx
         v(ijb) = v(ijp) - sy*dpbx
         w(ijb) = w(ijp) - sz*dpbx

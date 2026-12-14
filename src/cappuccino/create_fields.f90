@@ -103,6 +103,7 @@ subroutine create_fields
  
   allocate(dPdxi(3,numTotal),stat=ierr) 
     if(ierr /= 0)write(*,*)"allocation error: dPdxi"
+  p = 0.0_dp; pp = 0.0_dp; dPdxi = 0.0_dp   ! boundary values are read before the first bpres
   
   if ( piso .or. CN ) then
     allocate(po(numTotal),stat=ierr) 
@@ -272,6 +273,7 @@ subroutine create_fields
   ! Mass flows trough cell faces
   allocate(flmass(numFaces),stat=ierr) 
     if(ierr /= 0)write(*,*)"allocation error: flmass" 
+  flmass = 0.0_dp   ! periodic faces are read before their first assembly
 
   if (piso) then
 

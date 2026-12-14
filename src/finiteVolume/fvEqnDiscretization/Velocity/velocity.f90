@@ -99,6 +99,7 @@ subroutine calcuvw_assemble(pressure_implicit)
   use fieldManipulation, only: explDiv
   use clsvof, only: twoPhase, fst
   use phase_change, only: phaseChange, pc_Cd
+  use porous_media, only: porous, por_update, por_momentum_sources
   use moving_mesh, only: vol_unsteady
   
   implicit none
@@ -193,6 +194,12 @@ subroutine calcuvw_assemble(pressure_implicit)
 
   ! Update values of Lorentz force vector components in MHD case.
   if( calcEpot)  call calculate_Lorentz_force
+
+  ! Porous zones: resistance tensor (Picard/Newton linearisation) from the current velocity, implicit/deferred sources.
+  if( porous ) then
+    call por_update
+    call por_momentum_sources( pressure_implicit )
+  endif
 
   !----------------------------------------------------------------------------
   ! CALCULATE SOURCE TERMS INTEGRATED OVER VOLUME

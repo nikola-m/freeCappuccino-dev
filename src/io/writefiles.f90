@@ -26,6 +26,8 @@ subroutine writefiles
   use mhd
   use clsvof, only: twoPhase, vof, lsf, kappa
   use phase_change, only: phaseChange, pc_fl
+  use porous_media, only: porous, por_out, por_outname, POR_NOUT, por_prepare_output, por_write_profiles
+  use concentration, only: calcCon, con_age
   use velocity, only: calc_wall_shear
   use wall_hemodynamics, only: hemo_write_patch, hemo_report
   use node_interpolation, only: interpolate_to_nodes
@@ -214,6 +216,22 @@ subroutine writefiles
 
   if( phaseChange ) call vtu_write_XML_scalar_field ( output_unit, 'fl', pc_fl )
 
+  if( calcCon ) then
+    if( con_age ) then
+      call vtu_write_XML_scalar_field ( output_unit, 'age', con )
+    else
+      call vtu_write_XML_scalar_field ( output_unit, 'C', con )
+    endif
+  endif
+
+  if( porous ) then
+    call por_prepare_output
+    do i=1,POR_NOUT
+      call vtu_write_XML_scalar_field ( output_unit, trim(por_outname(i)), por_out(:,i) )
+    enddo
+    call por_write_profiles
+  endif
+
   if( twoPhase ) then
     call vtu_write_XML_scalar_field ( output_unit, 'vof', vof )
     call vtu_write_XML_scalar_field ( output_unit, 'lsf', lsf )
@@ -347,6 +365,20 @@ subroutine writefiles
     if( calcEpot ) call vtu_write_XML_scalar_field_boundary ( output_unit, 'Epot', Epot, istart, iend )
 
     if( phaseChange ) call vtu_write_XML_scalar_field_boundary ( output_unit, 'fl', pc_fl, istart, iend )
+
+    if( calcCon ) then
+      if( con_age ) then
+        call vtu_write_XML_scalar_field_boundary ( output_unit, 'age', con, istart, iend )
+      else
+        call vtu_write_XML_scalar_field_boundary ( output_unit, 'C', con, istart, iend )
+      endif
+    endif
+
+    if( porous ) then
+      do i=1,POR_NOUT
+        call vtu_write_XML_scalar_field_boundary ( output_unit, trim(por_outname(i)), por_out(:,i), istart, iend )
+      enddo
+    endif
 
     if( twoPhase ) then
       call vtu_write_XML_scalar_field_boundary ( output_unit, 'vof', vof, istart, iend )

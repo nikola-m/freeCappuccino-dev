@@ -46,6 +46,12 @@ subroutine read_input_file
                     cl_ab2, cl_harmonic, cl_ic, cl_inside, cl_center, cl_radius, cl_flow, cl_vel, cl_omega, cl_vcenter, &
                     cl_T, cl_inflowF
   use phase_change, only: phaseChange, pc_Tsol, pc_Tliq, pc_cp, pc_L, pc_ks, pc_kl, pc_Amush, pc_eps, pc_maxit, pc_tolF
+  use porous_media, only: porous, por_nzones, por_name, por_shape, por_min, por_max, por_center, por_axis, por_rmin, &
+                          por_rmax, por_smin, por_smax, por_file, por_frame, por_dir, por_fwdSign, por_model, por_K, por_C2, &
+                          por_Krev, por_C2rev, por_A, por_B, por_Arev, por_Brev, por_t, por_h, por_tratio, por_eps, por_phi, &
+                          por_dhole, por_tauTable, por_beta0, por_md0, por_alphac, por_kdep, por_kplug, por_ks, por_tauc, &
+                          por_tauref, por_ns, por_kp, por_dpc, por_dpref, por_np, por_betaMax, por_nbins, &
+                          por_linearization, por_bfw, por_rcHarmonic, por_unsteadyEps, por_monPatch, por_monFreq
   use timescale, only: autotime, lenscale_option
   use moving_mesh, only: DynamicMesh, mm_motion, mm_patch, mm_amp, mm_freq, mm_vel, mm_center, mm_axis, mm_omega, &
                          mm_rbf, mm_radius, mm_epsilon, mm_fixed_patch
@@ -174,6 +180,8 @@ subroutine read_input_file
         tolAbsCon, &          ! Absolute residual level.
         tolRelCon, &          ! Relative drop in residual to exit linear solver.
         sigCon, &             ! Prandtl-Schmidt
+        con_age, &            ! Solve the mean age of fluid equation (source eps*rho) instead of a passive tracer.
+        schmidtCon, &         ! Laminar Schmidt number of the scalar (<0: pranl).
         !
         ! Physical model: Magnetohydrodynamics using Electric potential: Activation and solution details
         !
@@ -332,6 +340,42 @@ subroutine read_input_file
         pc_ks, pc_kl, &       ! Thermal conductivity of the solid and of the liquid [W/(m K)].
         pc_Amush, pc_eps, &   ! Constants C and eps of the Darcy sink C (1-fl)^2/(fl^3+eps) [kg/(m3 s)], [-].
         pc_maxit, pc_tolF, &  ! Max. no. of Newton iterations of the enthalpy equation and tolerance on the change of h.
+        !
+        ! Porous media and perforated walls: Darcy-Forchheimer / porous jump zones, fouling state (porous_media module)
+        !
+        porous, &             ! Activate porous zones True/False.
+        por_nzones, &         ! Number of porous zones (max 8); the arrays below are indexed by the zone.
+        por_name, &           ! Zone names (profile files porous_profile_<name>.dat).
+        por_shape, &          ! all, box, cylinder, file.
+        por_min, por_max, &   ! box: corners, e.g. por_min(:,1) = 0.,0.,0.
+        por_center, por_axis, & ! cylinder: point on the axis and axis direction (also axis of the radial frame and profiles).
+        por_rmin, por_rmax, & ! cylinder: radial band.
+        por_smin, por_smax, & ! cylinder: axial band (s measured from por_center along por_axis).
+        por_file, &           ! file: list of cell indices.
+        por_frame, &          ! isotropic, fixed (direction por_dir), radial (from por_axis).
+        por_dir, &            ! Principal direction for the fixed frame.
+        por_fwdSign, &        ! +1/-1: forward flow along +n/-n.
+        por_model, &          ! darcyForchheimer or jump.
+        por_K, por_C2, &      ! Permeability [m2] and inertial resistance [1/m], forward flow.
+        por_Krev, por_C2rev, &! The same for reverse flow (<0: same as forward).
+        por_A, por_B, &       ! jump: dp = A u + B u|u| [Pa], forward.
+        por_Arev, por_Brev, & ! jump: reverse flow (<0: same as forward).
+        por_t, por_h, &       ! Real thickness of the medium and thickness of the zone (thickness scaling).
+        por_tratio, &         ! Ratio of tangential to normal resistance.
+        por_eps, &            ! Porosity (fluid volume fraction) for the storage terms (mean age, transient momentum).
+        por_phi, por_dhole, & ! Perforation: open area fraction and hole diameter (hole velocity, Re, shear stress).
+        por_tauTable, &       ! File with (Re_h, tau*), tau* = tau d/(mu V_h); default tau* = 8.
+        por_beta0, por_md0, & ! Initial blocked fraction and deposit [kg/m2].
+        por_alphac, &         ! Specific cake resistance [m/kg].
+        por_kdep, por_kplug, &! Deposition [kg/m3] and plugging [1/m] rate coefficients.
+        por_ks, por_tauc, por_tauref, por_ns, & ! Shear removal of deposit.
+        por_kp, por_dpc, por_dpref, por_np, &   ! Pressure removal of plugs.
+        por_betaMax, &        ! Upper bound of the blocked fraction.
+        por_nbins, &          ! Bins of the axial profiles.
+        por_linearization, &  ! picard or newton.
+        por_bfw, por_rcHarmonic, & ! Body force weighted face pressure, harmonic Rhie-Chow coefficient at porous faces.
+        por_unsteadyEps, &    ! rho/eps du/dt in transient runs.
+        por_monPatch, por_monFreq, & ! Patches monitored in porous_history.dat, frequency in steady runs.
         !
         ! Moving (dynamic) mesh: deformation by radial basis functions (RBF), prescribed motion of the wall patches
         !

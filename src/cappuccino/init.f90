@@ -29,6 +29,9 @@ subroutine init
   use mhd
   use clsvof, only: twoPhase, clsvof_init
   use phase_change, only: phaseChange, pc_init
+  use porous_media, only: porous, por_init, por_withCon
+  use concentration, only: calcCon, con_init
+  use simple_allspeeds, only: asimple
   use coupled_pU, only: coupled
   use moving_mesh, only: DynamicMesh, mm_init, mm_unsupported
   use wall_distance
@@ -254,7 +257,7 @@ subroutine init
   enddo
 
   ! Average velocity at outlet boundary
-  uav = flomas/(densit*outare)
+  uav = flomas/(densit*max(outare,1.0e-300_dp))   ! no outlet: outare = 0
 
   ! Mass flow trough outlet faces using Uav velocity
 
@@ -348,6 +351,29 @@ subroutine init
 ! > Phase change: liquid fraction from the initial temperature (or restart file), Darcy sink.
 !
   if( phaseChange ) call pc_init
+
+!
+! > Porous zones: cells of the zones, coefficients, fouling state (or restart file), monitors.
+!
+  if( porous ) then
+    if( .not. coupled ) then
+      if( asimple .or. PISO .or. .not. SIMPLE ) then
+        write(*,'(a)') ' *** Porous media: use SIMPLE = T or coupled = T (not PISO, asimple).'
+        stop
+      endif
+    endif
+    if( twoPhase .or. compressible .or. DynamicMesh ) then
+      write(*,'(a)') ' *** Porous media: two-phase, compressible and moving mesh flows are not supported.'
+      stop
+    endif
+    por_withCon = calcCon
+    call por_init
+  endif
+
+!
+! > Passive scalar / mean age of fluid: initial and boundary values from 0/C, restart.
+!
+  if( calcCon ) call con_init
 
 !
 ! > Moving mesh: check of the setup, control points and RBF matrix, old coordinates and volumes. In a restarted run the mesh

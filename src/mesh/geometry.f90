@@ -421,6 +421,13 @@ subroutine read_mesh_native
   allocate( r8tmp(numCells))
   r8tmp = 0.0_dp
 
+  ! The face areas, face centres, cell volumes and cell centres below are accumulated: start from zero (allocate does not
+  ! initialise; with non-zeroed heap memory the geometry was NaN at the first iteration for some mesh sizes).
+  arx = 0.0_dp; ary = 0.0_dp; arz = 0.0_dp
+  xf = 0.0_dp;  yf = 0.0_dp;  zf = 0.0_dp
+  xc = 0.0_dp;  yc = 0.0_dp;  zc = 0.0_dp
+  vol = 0.0_dp
+
 
   !%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
   ! > Cell volumes, cell centers and cell face centers
@@ -1322,6 +1329,13 @@ subroutine read_mesh_openfoam
   ! Allocate tmp array of doubles 
   allocate( r8tmp(numCells))
   r8tmp = 0.0_dp
+
+  ! The face areas, face centres, cell volumes and cell centres below are accumulated: start from zero (allocate does not
+  ! initialise; with non-zeroed heap memory the geometry was garbage, NaN at the first iteration for some mesh sizes).
+  arx = 0.0_dp; ary = 0.0_dp; arz = 0.0_dp
+  xf = 0.0_dp;  yf = 0.0_dp;  zf = 0.0_dp
+  xc = 0.0_dp;  yc = 0.0_dp;  zc = 0.0_dp
+  vol = 0.0_dp
 
 
   !%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%

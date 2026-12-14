@@ -16,7 +16,7 @@ contains
     
 !***********************************************************************
 !
-subroutine gradp_and_sources(p)
+subroutine gradp_and_sources(p, correction)
 !
 !***********************************************************************
 
@@ -24,16 +24,24 @@ subroutine gradp_and_sources(p)
   use parameters, only: small
   use variables, only: dPdxi
   use sparse_matrix, only: su,sv,sw,apu
+  use porous_media, only: porous, por_face_pressure, por_bnd_pressure
 
   implicit none
 
-  real(dp), dimension(numTotal), intent(in) :: p
+  real(dp), dimension(numTotal), intent(inout) :: p
+  logical, intent(in), optional :: correction   ! p is a pressure correction: no resistance force term in the porous
+                                                ! body force weighted face pressure (its weights are used)
 
   ! Local
   integer :: i,ijp,ijn,ijb,iface,istage
   real(dp) :: dfxe,dfye,dfze
   real(dp) :: pf
   real(dp) :: volr
+  real(dp) :: wpn, cpf
+  logical :: corr
+
+  corr = .false.
+  if ( present(correction) ) corr = correction
 
 !
 !***********************************************************************
@@ -56,6 +64,11 @@ subroutine gradp_and_sources(p)
 
       ! Value of the variable at cell-face center
       pf = face_value_cds( ijp, ijn, facint(i), p )
+
+      ! Porous zones: body force weighted face pressure at faces of porous cells
+      if ( porous ) then
+        if ( por_face_pressure( ijp, ijn, i, wpn, cpf ) ) pf = (1.0_dp-wpn)*p(ijp) + wpn*p(ijn) + merge(0.0_dp, cpf, corr)
+      endif
 
 
       ! Contribution =(interpolated mid-face value)x(area)
@@ -84,6 +97,9 @@ subroutine gradp_and_sources(p)
       ! Pressure on face based on "Standard" interpolation in Fluent.
       ! This is weighted interpolation where weights are mass flows estimated at respective cell center
       pf = ( p(ijp)*Apu(ijp)+p(ijn)*Apu(ijn) ) / ( Apu(ijp) + Apu(ijn) + small )
+      if ( porous ) then
+        if ( por_face_pressure( ijp, ijn, i, wpn, cpf ) ) pf = (1.0_dp-wpn)*p(ijp) + wpn*p(ijn) + merge(0.0_dp, cpf, corr)
+      endif
 
 
       ! Contribution =(interpolated mid-face value)x(area)
@@ -122,6 +138,7 @@ subroutine gradp_and_sources(p)
 
     ! Update boundary pressure
     call bpres(p,istage)
+    if ( porous .and. .not. corr ) call por_bnd_pressure(p)   ! dp/dn = f.n at walls/symmetry of porous cells
 
 
     ! Recalculate sum(-pf*Sf) over inner faces in second stage only if we use 'central' scheme
@@ -138,6 +155,9 @@ subroutine gradp_and_sources(p)
         ijn = neighbour(i)
 
         pf = face_value_central( ijp, ijn, xf(i), yf(i), zf(i),  p, dPdxi ) 
+        if ( porous ) then
+          if ( por_face_pressure( ijp, ijn, i, wpn, cpf ) ) pf = (1.0_dp-wpn)*p(ijp) + wpn*p(ijn) + merge(0.0_dp, cpf, corr)
+        endif
 
 
         ! Contribution =(interpolated mid-face value)x(area)

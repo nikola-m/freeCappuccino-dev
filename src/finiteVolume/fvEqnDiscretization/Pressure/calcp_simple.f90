@@ -50,6 +50,7 @@ subroutine calcp_simple
   use faceflux_mass
   use nablap
   use velocity, only: updateVelocityAtBoundary
+  use porous_media, only: porous, por_simple_correction
   use moving_mesh, only: DynamicMesh, flmass_grid, mm_pressure_source
   
 #ifdef LIS  
@@ -417,13 +418,18 @@ subroutine calcp_simple
 
 
     ! Use this to get: Source(u_i) = sum_f {-p'}_f * S_fi.
-    call gradp_and_sources(pp)
+    call gradp_and_sources(pp, .true.)
 
     ! Correction is: u = u* + sum_f {-p'}_f * S_fi / ap.
 
-    u(1:numCells) = u(1:numCells) + su*apu
-    v(1:numCells) = v(1:numCells) + sv*apv
-    w(1:numCells) = w(1:numCells) + sw*apw
+    if ( porous ) then
+      ! Porous zones: u' = A^-1 F' with the 3x3 block of the resistance tensor in porous cells
+      call por_simple_correction
+    else
+      u(1:numCells) = u(1:numCells) + su*apu
+      v(1:numCells) = v(1:numCells) + sv*apv
+      w(1:numCells) = w(1:numCells) + sw*apw
+    endif
     p(1:numCells) = p(1:numCells) + urfp*(pp(1:numCells)-ppref)
 
 

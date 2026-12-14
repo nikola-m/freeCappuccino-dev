@@ -1,9 +1,21 @@
 module concentration
 !
-! Implementation of sclar transport equation for concentration.
+! Implementation of scalar transport equation for concentration.
+!
+! Discussion:
+!   d(eps rho C)/dt + div(rho U C) = div( Gamma grad C ) + eps rho S
+!
+!   eps is the porosity of porous zones (porous_media module, por_storage, 1 elsewhere), U is the superficial velocity.
+!   With con_age = T the equation is the equation of the mean age of fluid (S = 1, C = mean age in seconds; Sandberg 1981,
+!   Ghirelli & Leckner 2004): C = 0 at inlets, zero gradient at outlets and walls. The mass flow averaged age at an
+!   outlet is the mean residence time V/Q, and the age field shows where fluid stays long (dead zones). Without con_age
+!   the equation is a passive tracer: a step or pulse of C at an inlet in a transient run gives the residence time
+!   distribution (F(t) or E(t) curve) as the mass flow averaged C at an outlet (porous_history.dat).
+!   Initial and boundary values are read from 0/C.
 !
   use types
   use scalar_fluxes, only: facefluxsc
+  use porous_media, only: porous, por_storage
 
   implicit none
 
@@ -21,10 +33,13 @@ module concentration
   real(dp) :: tolAbsCon = 1e-13                               ! Absolute residual level.
   real(dp) :: tolRelCon = 0.025                               ! Relative drop in residual to exit linear solver.
   real(dp) :: sigCon = 0.9_dp                                 ! Prandtl-Schmidt
+  logical  :: con_age = .False.                               ! Solve for the mean age of fluid (source eps*rho).
+  real(dp) :: schmidtCon = -1.0_dp                            ! Laminar Schmidt number (<0: use pranl).
   
   public :: calcCon, urfCon, gdsCon, cSchemeCon, dSchemeCon, nrelaxCon, lSolverCon, maxiterCon, tolAbsCon, tolRelCon, sigCon ! params
+  public :: con_age, schmidtCon
 
-  public :: calculate_concentration_field
+  public :: calculate_concentration_field, con_init, con_write_restart
 
 contains
 
@@ -56,12 +71,14 @@ subroutine calculate_concentration_field
   real(dp) :: fimax,fimin
   real(dp) :: urfr,urfm
   real(dp) :: are,nxf,nyf,nzf,dcoef,dCn
+  real(dp) :: epsc
 
 
   ! Variable specific coefficients:
   gam = gdsCon          !< first to higher order convection scheme blending parameter gamma.
   prtr = 1./sigCon   !< reciprocal value of Prandtl-Schmidt number
   prl = 1./pranl
+  if ( schmidtCon > 0.0_dp ) prl = 1.0_dp/schmidtCon
 
 ! Calculate gradient: 
   call grad(Con,dCondxi)
@@ -77,10 +94,17 @@ subroutine calculate_concentration_field
 
   do inp=1,numCells
 
+    ! Porosity (fluid volume fraction) of porous zones
+    epsc = 1.0_dp
+    if ( porous ) epsc = por_storage(inp)
+
+    ! Mean age of fluid: source eps*rho per unit volume
+    if ( con_age ) su(inp) = su(inp) + epsc*den(inp)*vol(inp)
+
     ! UNSTEADY TERM
     if (ltransient) then
 
-      apotime = den(inp)*vol_unsteady(inp)/timestep ! old volume on a moving mesh
+      apotime = epsc*den(inp)*vol_unsteady(inp)/timestep ! old volume on a moving mesh
 
       if( bdf .or. cn ) then
         su(inp) = su(inp) + apotime*Cono(inp)
@@ -305,6 +329,7 @@ subroutine calculate_concentration_field
 
     do ijp=1,numCells
       apotime=den(ijp)*vol(ijp)/timestep
+      if ( porous ) apotime = apotime*por_storage(ijp)
       off_diagonal_terms = sum( a( ia(ijp) : ia(ijp+1)-1 ) ) - a(diag(ijp))
       su(ijp) = su(ijp) + (apotime + off_diagonal_terms)*Cono(ijp)
       sp(ijp) = sp(ijp)+apotime
@@ -322,7 +347,7 @@ subroutine calculate_concentration_field
     ! Main diagonal term assembly:
     ! Sum all coefs in a row of a sparse matrix, but since we also included diagonal element 
     ! we substract it from the sum, to eliminate it from the sum.
-    off_diagonal_terms  = sum( a(ia(inp) : ia(inp+1)-1) ) - a(diag(ijp))
+    off_diagonal_terms  = sum( a(ia(inp) : ia(inp+1)-1) ) - a(diag(inp))
     a(diag(inp)) = sp(inp) - off_diagonal_terms
 
     ! Underelaxation:
@@ -350,5 +375,55 @@ subroutine calculate_concentration_field
 
 end subroutine
 
+
+
+!***********************************************************************
+subroutine con_init
+!
+!  Initial and boundary values of the concentration from 0/C (boundary types as for the other scalars: inlet Dirichlet,
+!  walls Neumann/zeroGradient...), field of the restart file concentration.restart in a restarted run.
+!
+  use types
+  use parameters
+  use geometry, only: numCells, numTotal
+  use variables, only: con, cono, conoo, dCondxi
+  use field_initialization, only: initialize_scalar_field
+
+  implicit none
+
+  integer :: iu, n
+  logical :: ex
+
+  call initialize_scalar_field( con, dCondxi, 9, 'C' )
+
+  if ( lread ) then
+    inquire( file='concentration.restart', exist=ex )
+    if ( ex ) then
+      open( newunit=iu, file='concentration.restart', form='unformatted', access='stream', status='old' )
+      read(iu) n
+      if ( n == numTotal ) then
+        read(iu) con
+        write(6,'(a)') '  Concentration read from concentration.restart.'
+      endif
+      close(iu)
+    endif
+  endif
+
+  if ( allocated(cono) ) cono = con
+  if ( allocated(conoo) ) conoo = con
+
+end subroutine
+
+
+subroutine con_write_restart
+  use geometry, only: numTotal
+  use variables, only: con
+  implicit none
+  integer :: iu
+  open( newunit=iu, file='concentration.restart', form='unformatted', access='stream', status='replace' )
+  write(iu) numTotal
+  write(iu) con
+  close(iu)
+end subroutine
 
 end module

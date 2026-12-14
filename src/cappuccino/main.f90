@@ -73,6 +73,7 @@ program cappuccino
   use moving_mesh, only: DynamicMesh, mm_advance
   use temperature
   use phase_change, only: phaseChange, pc_time_shift, calc_phase_change, pc_monitor
+  use porous_media, only: porous, por_time_advance, por_monitor
   use energy_equation, only: calc_energy, calcEn
   use concentration
   use mhd
@@ -151,6 +152,9 @@ program cappuccino
 
       ! Phase change: liquid fraction of the previous time levels.
       if( phaseChange ) call pc_time_shift
+
+      ! Porous zones: fouling state (blockage, deposit) advanced over the new time step, exact exponential update.
+      if( porous ) call por_time_advance
 
       ! Automatic timescale for pseudotransient
       if ( autotime ) call set_timescale
@@ -277,6 +281,8 @@ program cappuccino
 
           if( phaseChange ) call pc_monitor
 
+          if( porous ) call por_monitor( .true. )
+
           ! Write values at monitoring points
           ! call writehistory
 
@@ -300,6 +306,8 @@ program cappuccino
      
           !  Observe change in values during simulation
           call log_monitored_values
+
+          if( porous ) call por_monitor( mod(itime,nzapis).eq.0 .or. (itime-itimes+1).eq.numstep .or. source.lt.tolerance )
 
 
           ! Write field values after nzapis iterations or at the end of false-time-stepping simulation:

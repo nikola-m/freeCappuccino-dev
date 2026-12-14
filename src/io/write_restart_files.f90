@@ -11,6 +11,8 @@ subroutine write_restart_files
   use statistics
   use clsvof, only: twoPhase, clsvof_write_restart
   use phase_change, only: phaseChange, pc_write_restart
+  use porous_media, only: porous, por_write_restart
+  use concentration, only: calcCon, con_write_restart
   use wall_hemodynamics, only: hemo_write_restart
 
   implicit none
@@ -74,6 +76,10 @@ subroutine write_restart_files
   if( twoPhase ) call clsvof_write_restart
 
   if( phaseChange ) call pc_write_restart
+
+  if( porous ) call por_write_restart
+
+  if( calcCon ) call con_write_restart
 
 
   ! --------------------------------------------------------------

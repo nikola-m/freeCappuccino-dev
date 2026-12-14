@@ -24,6 +24,7 @@ module faceflux_mass
   use variables, only: den,U,V,W,dUdxi,dVdxi,dWdxi,p,pp,dpdxi
   use sparse_matrix, only: apu,apv,apw
   use interpolation
+  use porous_media, only: porous, por_rc_face, por_Dcell
 
   implicit none
 
@@ -156,15 +157,13 @@ subroutine facefluxmass(i, ijp, ijn, xf, yf, zf, arx, ary, arz, lambda, cap, can
   fluxmass = dene*(ui*arx+vi*ary+wi*arz) + cap*(dpe-dpxi-dpyi-dpzi)  
 
   ! 2)
-  ! Pressure gradient along normal between N' and P' point which are on face normal direction.
+  ! ! Pressure gradient along normal between N' and P' point which are on face normal direction.
   ! dpn = dpe/(xpn*nxx+ypn*nyy+zpn*nzz)
-
-  ! Rhie-Chow Interpolation 
+  ! ! Rhie-Chow Interpolation 
   ! ui = ui - Dpu * (dpn - dpxi)
   ! vi = vi - Dpv * (dpn - dpyi)
   ! wi = wi - Dpw * (dpn - dpzi)
-
-  ! MASS FLUX via Rhie-Chow Interpolation
+  ! ! MASS FLUX via Rhie-Chow Interpolation
   ! fluxmass = dene*(ui*arx+vi*ary+wi*arz)
 
 end subroutine
@@ -242,6 +241,12 @@ subroutine facefluxmass2(i, ijp, ijn, arx, ary, arz, lambda, cap, can, fluxmass)
   dpyi = ( dPdxi(2,ijn)*fxn + dPdxi(2,ijp)*fxp ) * ypn
   dpzi = ( dPdxi(3,ijn)*fxn + dPdxi(3,ijp)*fxp ) * zpn
 
+  ! Porous zones: direction aware Rhie-Chow coefficient at faces of porous cells (porous_media module).
+  if ( porous ) then
+    call porous_face_correction( ijp, ijn, lambda, arx, ary, arz, Df(i), dene, cap )
+    can = cap
+  endif
+
   ! MASS FLUX via Rhie-Chow Interpolation
   fluxmass = dene*(ui*arx+vi*ary+wi*arz) + cap*(p(ijn)-p(ijp)-dpxi-dpyi-dpzi)
 
@@ -249,6 +254,25 @@ subroutine facefluxmass2(i, ijp, ijn, arx, ary, arz, lambda, cap, can, fluxmass)
 end subroutine
 
 
+
+
+!***********************************************************************
+subroutine porous_face_correction( ijp, ijn, lambda, arx, ary, arz, dff, dene, cap )
+!
+!  Rhie-Chow coefficient at a face of a porous cell: cap = -rho (V/a)_f Df with direction aware cell coefficients
+!  (porous_media module). No change at other faces.
+!
+  implicit none
+  integer, intent(in) :: ijp, ijn
+  real(dp), intent(in) :: lambda, arx, ary, arz, dff, dene
+  real(dp), intent(inout) :: cap
+  real(dp) :: Kj
+
+  Kj = -cap/(dene*dff)
+  call por_rc_face( ijp, ijn, lambda, arx, ary, arz, Kj )
+  cap = -dene*Kj*dff
+
+end subroutine
 
 !***********************************************************************
 !
@@ -294,10 +318,10 @@ subroutine facefluxmass3(i, ijp, ijn, xf, yf, zf, arx, ary, arz, lambda, cap, ca
 
   ! UI-> (U)f -> second order interpolation at face
   ! Try this - like in Fluent Theory Guide - mass flow weighted interpolation
-  Kj = ( Apu(ijp) + Apu(ijn) + small )
-  ui = ( u(ijp)*Apu(ijn)+u(ijn)*Apu(ijp) ) / Kj
-  vi = ( v(ijp)*Apv(ijn)+v(ijn)*Apv(ijp) ) / Kj
-  wi = ( w(ijp)*Apw(ijn)+w(ijn)*Apw(ijp) ) / Kj
+  ! (each component with its own weights: the diagonals of u, v, w differ e.g. with anisotropic porous resistance)
+  ui = ( u(ijp)*Apu(ijn)+u(ijn)*Apu(ijp) ) / ( Apu(ijp) + Apu(ijn) + small )
+  vi = ( v(ijp)*Apv(ijn)+v(ijn)*Apv(ijp) ) / ( Apv(ijp) + Apv(ijn) + small )
+  wi = ( w(ijp)*Apw(ijn)+w(ijn)*Apw(ijp) ) / ( Apw(ijp) + Apw(ijn) + small )
 
   dpe = p(ijn) + dPdxi(1,ijn)*(xf-xc(ijn))+dPdxi(2,ijn)*(yf-yc(ijn))+dPdxi(3,ijn)*(zf-zc(ijn)) - &
         p(ijp) + dPdxi(1,ijp)*(xf-xc(ijp))+dPdxi(2,ijp)*(yf-yc(ijp))+dPdxi(3,ijp)*(zf-zc(ijp))
@@ -370,14 +394,20 @@ subroutine facefluxmass2_periodic(i, ijp, ijn, xf, yf, zf, arx, ary, arz, lambda
   ! wi = face_value_central( ijp, ijn, xf, yf, zf, w, dWdxi )
 
   ! ! Try this - like in Fluent Theory Guide - mass flow weighted interpolation
-  Kj = ( Apu(ijp) + Apu(ijn) + small )
-  ui = ( u(ijp)*Apu(ijn)+u(ijn)*Apu(ijp) ) / Kj
-  vi = ( v(ijp)*Apv(ijn)+v(ijn)*Apv(ijp) ) / Kj
-  wi = ( w(ijp)*Apw(ijn)+w(ijn)*Apw(ijp) ) / Kj
+  ! (each component with its own weights: the diagonals of u, v, w differ e.g. with anisotropic porous resistance)
+  ui = ( u(ijp)*Apu(ijn)+u(ijn)*Apu(ijp) ) / ( Apu(ijp) + Apu(ijn) + small )
+  vi = ( v(ijp)*Apv(ijn)+v(ijn)*Apv(ijp) ) / ( Apv(ijp) + Apv(ijn) + small )
+  wi = ( w(ijp)*Apw(ijn)+w(ijn)*Apw(ijp) ) / ( Apw(ijp) + Apw(ijn) + small )
 
   dpxi = ( dPdxi(1,ijn)*fxn + dPdxi(1,ijp)*fxp ) * xpn
   dpyi = ( dPdxi(2,ijn)*fxn + dPdxi(2,ijp)*fxp ) * ypn
   dpzi = ( dPdxi(3,ijn)*fxn + dPdxi(3,ijp)*fxp ) * zpn
+
+  ! Porous zones: direction aware Rhie-Chow coefficient at faces of porous cells (porous_media module).
+  if ( porous ) then
+    call porous_face_correction( ijp, ijn, lambda, arx, ary, arz, dfp, dene, cap )
+    can = cap
+  endif
 
   ! MASS FLUX via Rhie-Chow Interpolation
   fluxmass = dene*(ui*arx+vi*ary+wi*arz) + cap*(p(ijn)-p(ijp)-dpxi-dpyi-dpzi)
@@ -795,7 +825,7 @@ subroutine facefluxmassCorrPressBnd(ijp, ijb, xf, yf, zf, arx, ary, arz, fluxmas
   ypn = yf-yc(ijp)
   zpn = zf-zc(ijp)
 
-  cap = vol(ijp)*apu(ijp)/(arx*xpn+ary*ypn+arz*zpn)
+  cap = por_Dcell(ijp,arx,ary,arz)/(arx*xpn+ary*ypn+arz*zpn)    ! = vol*apu outside of porous zones
 
   dpcor = -pp(ijp) ! it's pp(ijb)-pp(ijp) with p' at pressure bnd is zero by default.
 
@@ -861,7 +891,7 @@ subroutine facefluxmassPressBnd(ijp, ijb, xf, yf, zf, arx, ary, arz, cap, fluxma
   zpn = zf-zc(ijp)
 
 
-  capp = vol(ijp)*apu(ijp)/(arx*xpn+ary*ypn+arz*zpn)
+  capp = por_Dcell(ijp,arx,ary,arz)/(arx*xpn+ary*ypn+arz*zpn)   ! = vol*apu outside of porous zones
 
   dpcor = p(ijb)-p(ijp)-( dpdxi(1,ijp)*xpn+dpdxi(2,ijp)*ypn+dpdxi(3,ijp)*zpn )
 

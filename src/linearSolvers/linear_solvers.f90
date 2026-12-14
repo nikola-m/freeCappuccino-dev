@@ -160,6 +160,7 @@ subroutine GaussSeidel( n, nnz, ia, ja, a, diag, fi, rhs, resor, itr_max, tol_ab
     if( res0.lt.tol_abs ) then
       write(*,'(3a,1PE10.3,a,1PE10.3,a)') '  Gauss-Seidel:  Solving for ',trim( chvar ), &
       ', Initial residual = ',res0,', Final residual = ',res0,', No Iterations 1'
+      resor = res0   ! intent(out): set on early exit too (it was undefined; the outer loop never converged)
       return
     endif  
 
@@ -266,6 +267,7 @@ subroutine dpcg( n, nnz, ia, ja, a, diag, fi, rhs, resor, itr_max, tol_abs, tol_
     if(res0.lt.tol_abs) then
       write(*,'(3a,1PE10.3,a,1PE10.3,a)') '  PCG(Jacobi):  Solving for ',trim( chvar ), &
       ', Initial residual = ',res0,', Final residual = ',res0,', No Iterations 0'
+      resor = res0   ! intent(out): set on early exit too (it was undefined; the outer loop never converged)
       return
     endif
 !
@@ -428,6 +430,7 @@ subroutine iccg( n, nnz, ia, ja, a, diag, fi, rhs, resor, itr_max, tol_abs, tol_
     if( res0.lt.tol_abs ) then
       write(*,'(3a,1PE10.3,a,1PE10.3,a)') '  PCG(IC0):  Solving for ',trim( chvar ), &
       ', Initial residual = ',res0,', Final residual = ',res0,', No Iterations 0'
+      resor = res0   ! intent(out): set on early exit too (it was undefined; the outer loop never converged)
       return
     endif  
 
@@ -602,6 +605,7 @@ subroutine bicgstab( n, nnz, ia, ja, a, diag, fi, rhs, resor, itr_max, tol_abs, 
     if(res0.lt.tol_abs) then
       write(*,'(3a,1PE10.3,a,1PE10.3,a)') '  BiCGStab(ILU(0)):  Solving for ',trim(chvar), &
       ', Initial residual = ',res0,', Final residual = ',res0,', No Iterations 0'
+      resor = res0   ! intent(out): set on early exit too (it was undefined; the outer loop never converged)
       return
     endif
 
