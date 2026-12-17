@@ -6,6 +6,7 @@ module gradients
 use types
 use geometry
 use sparse_matrix, only: ia,ja,diag
+use mpi_module, only: isproc, fine_halo, halo_exchange
 
 implicit none
 
@@ -109,8 +110,76 @@ end subroutine
 
 
 !***********************************************************************
-!
+! Parallel run (domain decomposition): the gradient of a field needs its values in the halo cells of the process faces
+! (boundary slots of phi). The wrappers below exchange them on a copy of the field (phi is intent(in)), compute the gradient
+! and exchange the gradient, so that dPhidxi(:,ijb) of a process face is the gradient of the cell on the other side.
+! Without 'process' boundaries (serial run) the *_local routines are called directly.
+!***********************************************************************
 subroutine grad_scalar_field(phi,dPhidxi)
+  implicit none
+  real(dp), dimension(numTotal), intent(in) :: phi
+  real(dp), dimension(3,numTotal), intent(inout) :: dPhidxi
+  real(dp), dimension(:), allocatable :: pw
+
+  if ( fine_halo%n == 0 ) then
+    call grad_scalar_field_local(phi,dPhidxi)
+    return
+  endif
+  allocate( pw(numTotal) )
+  pw = phi
+  call halo_exchange( fine_halo, pw )
+  call grad_scalar_field_local(pw,dPhidxi)
+  call halo_exchange( fine_halo, dPhidxi )
+  deallocate( pw )
+end subroutine
+
+subroutine grad_vector_field(U,V,W,dUdxi,dVdxi,dWdxi)
+  implicit none
+  real(dp), dimension(numTotal), intent(in) :: U,V,W
+  real(dp), dimension(3,numTotal), intent(inout) :: dUdxi,dVdxi,dWdxi
+  real(dp), dimension(:), allocatable :: uw, vw, ww
+
+  if ( fine_halo%n == 0 ) then
+    call grad_vector_field_local(U,V,W,dUdxi,dVdxi,dWdxi)
+    return
+  endif
+  allocate( uw(numTotal), vw(numTotal), ww(numTotal) )
+  uw = U; vw = V; ww = W
+  call halo_exchange( fine_halo, uw )
+  call halo_exchange( fine_halo, vw )
+  call halo_exchange( fine_halo, ww )
+  call grad_vector_field_local(uw,vw,ww,dUdxi,dVdxi,dWdxi)
+  call halo_exchange( fine_halo, dUdxi )
+  call halo_exchange( fine_halo, dVdxi )
+  call halo_exchange( fine_halo, dWdxi )
+  deallocate( uw, vw, ww )
+end subroutine
+
+subroutine grad_scalar_field_w_option(phi,dPhidxi,option,option_limiter)
+  implicit none
+  real(dp), dimension(numTotal), intent(in) :: phi
+  real(dp), dimension(3,numTotal), intent(inout) :: dPhidxi
+  character( len=* ), intent(in) :: option
+  character( len=* ), intent(in), optional :: option_limiter
+  real(dp), dimension(:), allocatable :: pw
+
+  if ( fine_halo%n == 0 ) then
+    call grad_scalar_field_w_option_local(phi,dPhidxi,option,option_limiter)
+    return
+  endif
+  allocate( pw(numTotal) )
+  pw = phi
+  call halo_exchange( fine_halo, pw )
+  if ( option == 'gauss_corrected' ) call halo_exchange( fine_halo, dPhidxi )   ! the first guess of the gradient is an input
+  call grad_scalar_field_w_option_local(pw,dPhidxi,option,option_limiter)
+  call halo_exchange( fine_halo, dPhidxi )
+  deallocate( pw )
+end subroutine
+
+
+!***********************************************************************
+!
+subroutine grad_scalar_field_local(phi,dPhidxi)
 !
 !***********************************************************************
 !
@@ -144,7 +213,7 @@ implicit none
 
   else ! if(gauss) then
 
-    call grad_gauss(phi,dPhidxi)
+    call grad_gauss_local(phi,dPhidxi)
 
   endif 
 
@@ -176,7 +245,7 @@ end subroutine
 
 !***********************************************************************
 !
-subroutine grad_vector_field(U,V,W,dUdxi,dVdxi,dWdxi)
+subroutine grad_vector_field_local(U,V,W,dUdxi,dVdxi,dWdxi)
 !
 !***********************************************************************
 !
@@ -222,9 +291,9 @@ subroutine grad_vector_field(U,V,W,dUdxi,dVdxi,dWdxi)
 
   else ! gauss gradient
 
-    call grad_gauss(U,dUdxi)
-    call grad_gauss(V,dVdxi)
-    call grad_gauss(W,dWdxi)
+    call grad_gauss_local(U,dUdxi)
+    call grad_gauss_local(V,dVdxi)
+    call grad_gauss_local(W,dWdxi)
 
   endif
 
@@ -233,7 +302,7 @@ end subroutine
 
 !***********************************************************************
 !
-subroutine grad_scalar_field_w_option(phi,dPhidxi,option,option_limiter)
+subroutine grad_scalar_field_w_option_local(phi,dPhidxi,option,option_limiter)
 !
 !***********************************************************************
 !
@@ -274,7 +343,7 @@ implicit none
 
   elseif ( option == 'gauss' ) then
 
-    call grad_gauss(phi,dPhidxi)
+    call grad_gauss_local(phi,dPhidxi)
 
   elseif ( option == 'gauss_corrected' ) then
 
@@ -1022,8 +1091,8 @@ subroutine grad_gauss_corrected(u,dudxi)
   real(dp) :: fxn, fxp, xi, yi, zi, gx, gy, gz, fie, volr
   real(dp), dimension(:,:), allocatable :: g0
 
-  allocate( g0(3,numCells) )
-  g0 = dudxi(:,1:numCells)
+  allocate( g0(3,numTotal) )
+  g0 = dudxi
 
   dudxi = 0.0_dp
 
@@ -1060,6 +1129,22 @@ subroutine grad_gauss_corrected(u,dudxi)
     iface = numInnerFaces + i
     ijp = owner(iface)
     ijb = numCells + i
+    if ( isproc(i) ) then
+      ! process face: neighbour = halo cell ijb (value and first-guess gradient received from the other process)
+      fxn = facint(iface)
+      fxp = 1.0_dp - fxn
+      xi = xc(ijp)*fxp + xc(ijb)*fxn
+      yi = yc(ijp)*fxp + yc(ijb)*fxn
+      zi = zc(ijp)*fxp + zc(ijb)*fxn
+      gx = g0(1,ijp)*fxp + g0(1,ijb)*fxn
+      gy = g0(2,ijp)*fxp + g0(2,ijb)*fxn
+      gz = g0(3,ijp)*fxp + g0(3,ijb)*fxn
+      fie = u(ijp)*fxp + u(ijb)*fxn + gx*(xf(iface)-xi) + gy*(yf(iface)-yi) + gz*(zf(iface)-zi)
+      dudxi(1,ijp) = dudxi(1,ijp) + fie*arx(iface)
+      dudxi(2,ijp) = dudxi(2,ijp) + fie*ary(iface)
+      dudxi(3,ijp) = dudxi(3,ijp) + fie*arz(iface)
+      cycle
+    endif
     call gradbc( arx(iface), ary(iface), arz(iface), u(ijb), dudxi(1,ijp), dudxi(2,ijp), dudxi(3,ijp) )
   enddo
 
@@ -1141,9 +1226,10 @@ subroutine create_lsq_face_weights
     iface = numInnerFaces + i
     ijp = owner(iface)
 
-    Dx = xf(iface)-xc(ijp)
-    Dy = yf(iface)-yc(ijp)
-    Dz = zf(iface)-zc(ijp)
+    ! xcb = face centre, or the halo cell centre on a 'process' boundary
+    Dx = xcb(i)-xc(ijp)
+    Dy = ycb(i)-yc(ijp)
+    Dz = zcb(i)-zc(ijp)
     w  = 1.0_dp/(Dx*Dx + Dy*Dy + Dz*Dz)
 
     lsq_cb(1,i) = w*( Dmat(1,ijp)*Dx + Dmat(2,ijp)*Dy + Dmat(3,ijp)*Dz )
@@ -1497,9 +1583,10 @@ subroutine create_matrix_lsq_qr
     ! ijb = numCells + i
       neighbour_index(ijp) = neighbour_index(ijp) + 1
       l = neighbour_index(ijp)
-      D(1,l,ijp) = xf(iface)-xc(ijp)
-      D(2,l,ijp) = yf(iface)-yc(ijp)
-      D(3,l,ijp) = zf(iface)-zc(ijp)
+      ! xcb = face centre, or the halo cell centre on a 'process' boundary
+      D(1,l,ijp) = xcb(i)-xc(ijp)
+      D(2,l,ijp) = ycb(i)-yc(ijp)
+      D(3,l,ijp) = zcb(i)-zc(ijp)
   end do
 
   ! Form system matrix using QR decomposition:
@@ -1603,7 +1690,7 @@ subroutine grad_lsq_qr(Phi,dPhidxi)
   integer, parameter :: n=3, m=6  ! m is the number of neighbours, e.g. for structured 3D mesh it's 6
 
   real(dp), dimension(numTotal), intent(in)   :: Phi
-  real(dp), dimension(3,numCells), intent(inout) :: dPhidxi
+  real(dp), dimension(3,numTotal), intent(inout) :: dPhidxi
 
   !
   !    Locals
@@ -1859,6 +1946,7 @@ subroutine grad_lsq_dm(Phi,dPhidxi)
   real(dp) :: b1,b2,b3
 
 !
+
 !***********************************************************************
 !
 
@@ -2087,7 +2175,26 @@ end subroutine
 
 
 ! Gauss gradients
+! Gauss gradient of a field with halo exchange (parallel run), see grad_scalar_field. Called directly by some solvers.
 subroutine grad_gauss(u,dudxi)
+  implicit none
+  real(dp), dimension(numTotal), intent(in) :: u
+  real(dp), dimension(3,numTotal), intent(inout) :: dudxi
+  real(dp), dimension(:), allocatable :: pw
+
+  if ( fine_halo%n == 0 ) then
+    call grad_gauss_local(u,dudxi)
+    return
+  endif
+  allocate( pw(numTotal) )
+  pw = u
+  call halo_exchange( fine_halo, pw )
+  call grad_gauss_local(pw,dudxi)
+  call halo_exchange( fine_halo, dudxi )
+  deallocate( pw )
+end subroutine
+
+subroutine grad_gauss_local(u,dudxi)
 !
 !***********************************************************************
 !
@@ -2158,6 +2265,14 @@ subroutine grad_gauss(u,dudxi)
     ijp = owner(iface)
     ijb = numCells + i
     
+    if ( isproc(i) ) then
+      ! process face: face value interpolated between the owner cell and the halo cell
+      fie = u(ijp) + (u(ijb)-u(ijp))*facint(iface)
+      dudxi(1,ijp) = dudxi(1,ijp) + fie*arx(iface)
+      dudxi(2,ijp) = dudxi(2,ijp) + fie*ary(iface)
+      dudxi(3,ijp) = dudxi(3,ijp) + fie*arz(iface)
+      cycle
+    endif
     call gradbc( arx(iface), ary(iface), arz(iface), u(ijb), dudxi(1,ijp), dudxi(2,ijp), dudxi(3,ijp) )
 
   enddo

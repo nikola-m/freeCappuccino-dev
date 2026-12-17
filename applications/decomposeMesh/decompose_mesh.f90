@@ -35,8 +35,22 @@ program decompose_mesh
 !               principal axis of inertia, at the weighted median (any nparts). Default without METIS.
 !     'rcb'   - recursive coordinate bisection (split normal to the longest extent of the part).
 !
+!     'file=<name>' - the part (0-based) of every cell is read from the file <name>, one line per cell, for example the
+!               partition by the refinement tree written by the application amr (amr/partition).
+!
+!   Restart file ('restart' as the last argument): the restart file of the case (the undecomposed one, in the case
+!   directory) is split in processorN/restart: fields, fluxes and wall face fields go to the cells and faces of the
+!   subdomain (the halo slots of the process faces get the values of the neighbouring cells). The records are recognised
+!   by their size (numTotal reals: field, numFaces: mass flux, number of wall faces: wall field, anything else is
+!   copied), like in the application amr.
+!
+!   Reconstruction: 'decomposeMesh reconstruct <nparts> [file]' puts the restart files of processor0..processor<n-1>
+!   together in one restart file of the undecomposed mesh (default name restart.reconstructed). Together with the
+!   application amr this makes adaptive mesh refinement of parallel runs possible: reconstruct, amr, decompose again with 'restart'.
+!
 !   Usage (in the case directory):
-!     decomposeMesh <nparts> [metis|rib|rcb]
+!     decomposeMesh <nparts> [metis|rib|rcb|file=<name>] [restart]
+!     decomposeMesh reconstruct <nparts> [file]
 !
 !  Author:
 !    freeCappuccino contributors.
@@ -68,6 +82,15 @@ integer, allocatable :: part(:)
 
 integer :: i, ios
 character(len=64) :: arg
+character(len=256) :: partfile = ''
+logical :: split_restart = .false.
+type rec_t
+  integer(1), allocatable :: raw(:)
+end type
+type(rec_t), allocatable :: grec(:)          ! records of the global restart file
+integer :: ngrec = 0
+integer, allocatable :: gwall(:)             ! wall face number of the global faces (0: not a wall face)
+integer :: nwallG = 0
 
 !
 ! > Arguments
@@ -77,6 +100,23 @@ if ( command_argument_count() < 1 ) then
   stop
 endif
 call get_command_argument( 1, arg )
+if ( trim(arg) == 'reconstruct' ) then
+  if ( command_argument_count() < 2 ) then
+    write(*,'(a)') '  Usage: decomposeMesh reconstruct <nparts> [file]'
+    stop
+  endif
+  call get_command_argument( 2, arg )
+  read( arg, *, iostat=ios ) nparts
+  if ( ios /= 0 .or. nparts < 1 ) then
+    write(*,'(a)') '  decomposeMesh: the number of parts must be a positive integer'
+    stop
+  endif
+  partfile = 'restart.reconstructed'
+  if ( command_argument_count() > 2 ) call get_command_argument( 3, partfile )
+  call read_global_mesh
+  call reconstruct_restart
+  stop
+endif
 read( arg, *, iostat=ios ) nparts
 if ( ios /= 0 .or. nparts < 1 ) then
   write(*,'(a)') '  decomposeMesh: the number of parts must be a positive integer'
@@ -87,9 +127,20 @@ method = 'metis'
 #else
 method = 'rib'
 #endif
-if ( command_argument_count() > 1 ) call get_command_argument( 2, method )
+do i = 2, command_argument_count()
+  call get_command_argument( i, arg )
+  if ( trim(arg) == 'restart' ) then
+    split_restart = .true.
+  elseif ( arg(1:5) == 'file=' ) then
+    method = 'file'
+    partfile = arg(6:)
+  else
+    method = arg
+  endif
+enddo
 select case ( method )
   case ( 'rib', 'rcb' )
+  case ( 'file' )
   case ( 'metis' )
 #ifndef METIS
     write(*,'(a)') "  decomposeMesh: built without METIS (-DMETIS -lmetis), use 'rib' or 'rcb'"
@@ -122,8 +173,14 @@ else
       call partition_bisection( .true. )
     case ( 'rcb' )
       call partition_bisection( .false. )
+    case ( 'file' )
+      call partition_from_file
   end select
 endif
+
+! AMI interfaces: the cells on both sides of the interface of the patches of type 'ami' go to one part (the interface of
+! the solver is built from the complete patches).
+if ( nparts > 1 ) call colocate_ami
 
 do i = 0, nparts-1
   if ( count( part == i ) == 0 ) then
@@ -133,6 +190,8 @@ do i = 0, nparts-1
 enddo
 
 call report_partition
+
+if ( split_restart ) call read_global_restart
 
 !
 ! > Write the subdomains
@@ -314,6 +373,447 @@ end function
 !=======================================================================================================
 ! Partitioning
 !=======================================================================================================
+
+subroutine partition_from_file
+  implicit none
+  integer :: u, k
+  call get_unit( u )
+  open( unit=u, file=trim(partfile), status='old', iostat=ios )
+  if ( ios /= 0 ) then
+    write(*,'(a)') '  decomposeMesh: partition file '//trim(partfile)//' not found'
+    stop
+  endif
+  do k = 1, nc
+    read(u,*,iostat=ios) part(k)
+    if ( ios /= 0 ) then
+      write(*,'(a)') '  decomposeMesh: partition file '//trim(partfile)//' is too short'
+      stop
+    endif
+  enddo
+  close(u)
+  if ( minval(part) < 0 .or. maxval(part) >= nparts ) then
+    write(*,'(a)') '  decomposeMesh: partition file '//trim(partfile)//' has parts outside 0..nparts-1'
+    stop
+  endif
+end subroutine
+
+
+!=======================================================================================================
+! Restart files
+!=======================================================================================================
+
+subroutine read_records( fname, nrec, rec, ok )
+!
+! Records of an unformatted sequential file (4 byte record markers) as bytes.
+!
+  implicit none
+  character(len=*), intent(in) :: fname
+  integer, intent(out) :: nrec
+  type(rec_t), allocatable, intent(out) :: rec(:)
+  logical, intent(out) :: ok
+  type(rec_t), allocatable :: tmp(:)
+  integer :: u, n, n2, ios
+  integer(1), allocatable :: raw(:)
+
+  nrec = 0
+  allocate( rec(64) )
+  call get_unit( u )
+  open( unit=u, file=trim(fname), status='old', access='stream', form='unformatted', iostat=ios )
+  ok = ( ios == 0 )
+  if ( .not. ok ) return
+  do
+    read(u,iostat=ios) n
+    if ( ios /= 0 ) exit
+    allocate( raw(n) )
+    read(u,iostat=ios) raw
+    if ( ios /= 0 ) then
+      write(*,'(a)') '  decomposeMesh: restart file '//trim(fname)//' is truncated'
+      stop
+    endif
+    read(u,iostat=ios) n2
+    if ( ios /= 0 .or. n2 /= n ) then
+      write(*,'(a)') '  decomposeMesh: record markers of '//trim(fname)//' do not match'
+      stop
+    endif
+    nrec = nrec + 1
+    if ( nrec > size(rec) ) then
+      allocate( tmp(2*size(rec)) )
+      tmp(1:size(rec)) = rec
+      call move_alloc( tmp, rec )
+    endif
+    call move_alloc( raw, rec(nrec)%raw )
+  enddo
+  close(u)
+end subroutine
+
+
+subroutine write_records( fname, nrec, rec )
+  implicit none
+  character(len=*), intent(in) :: fname
+  integer, intent(in) :: nrec
+  type(rec_t), intent(in) :: rec(:)
+  integer :: u, k, n
+  call get_unit( u )
+  open( unit=u, file=trim(fname), status='replace', access='stream', form='unformatted' )
+  do k = 1, nrec
+    n = size( rec(k)%raw )
+    write(u) n
+    write(u) rec(k)%raw
+    write(u) n
+  enddo
+  close(u)
+end subroutine
+
+
+integer function record_kind( nbytes, nTot, nFace, nWall )
+!
+! 1: field (numTotal reals), 2: flux (numFaces reals), 3: wall face field, 0: anything else.
+!
+  implicit none
+  integer, intent(in) :: nbytes, nTot, nFace, nWall
+  record_kind = 0
+  if ( nbytes == 8*nTot ) then
+    record_kind = 1
+  elseif ( nbytes == 8*nFace ) then
+    record_kind = 2
+  elseif ( nbytes == 8*nWall ) then
+    record_kind = 3
+  endif
+end function
+
+
+subroutine global_wall_numbers
+  implicit none
+  integer :: ib, j
+  allocate( gwall(nf) )
+  gwall = 0
+  nwallG = 0
+  do ib = 1, nbnd
+    if ( trim(btype(ib)) /= 'wall' ) cycle
+    do j = 1, bnf(ib)
+      nwallG = nwallG + 1
+      gwall( bstart(ib)+j ) = nwallG
+    enddo
+  enddo
+end subroutine
+
+
+subroutine read_global_restart
+  implicit none
+  logical :: ok
+  call read_records( 'restart', ngrec, grec, ok )
+  if ( .not. ok ) then
+    write(*,'(a)') "  decomposeMesh: 'restart' given, but the file restart of the case directory cannot be read"
+    stop
+  endif
+  call global_wall_numbers
+  if ( nc + nfb == nf ) then
+    write(*,'(a)') '  decomposeMesh: numTotal equals numFaces, the records of the restart file cannot be recognised by size'
+    stop
+  endif
+  write(*,'(a,i0,a)') '  Restart file: ', ngrec, ' records'
+end subroutine
+
+
+subroutine split_restart_file( dir, ncl, nfil, nfl, gcell, lface, fdir )
+!
+! Restart file of one subdomain from the global one (see the header).
+!
+  implicit none
+  character(len=*), intent(in) :: dir
+  integer, intent(in) :: ncl, nfil, nfl, gcell(:), lface(:), fdir(:)
+
+  type(rec_t), allocatable :: lrec(:)
+  real(dp), allocatable :: g(:), l(:)
+  integer :: r, k, j, n, kind, nwl, gf, other
+
+  allocate( lrec(ngrec) )
+
+  nwl = 0
+  do k = nfil+1, nfl
+    if ( gwall(lface(k)) > 0 ) nwl = nwl + 1
+  enddo
+
+  do r = 1, ngrec
+    n = size( grec(r)%raw )
+    kind = record_kind( n, nc+nfb, nf, nwallG )
+    select case ( kind )
+      case ( 1 )
+        allocate( g(nc+nfb), l(ncl+nfl-nfil) )
+        g = transfer( grec(r)%raw, g )
+        do k = 1, ncl
+          l(k) = g(gcell(k))
+        enddo
+        do j = 1, nfl-nfil
+          gf = lface(nfil+j)
+          if ( gf > nfi ) then
+            l(ncl+j) = g(nc+gf-nfi)
+          else
+            ! process face: the value of the cell on the other side
+            if ( fdir(nfil+j) > 0 ) then
+              other = nei(gf)
+            else
+              other = own(gf)
+            endif
+            l(ncl+j) = g(other)
+          endif
+        enddo
+      case ( 2 )
+        allocate( g(nf), l(nfl) )
+        g = transfer( grec(r)%raw, g )
+        do k = 1, nfl
+          l(k) = real(fdir(k),dp) * g(lface(k))
+        enddo
+      case ( 3 )
+        allocate( g(nwallG), l(max(nwl,1)) )
+        g = transfer( grec(r)%raw, g )
+        j = 0
+        do k = nfil+1, nfl
+          if ( gwall(lface(k)) > 0 ) then
+            j = j + 1
+            l(j) = g( gwall(lface(k)) )
+          endif
+        enddo
+      case default
+        allocate( lrec(r)%raw(n) )
+        lrec(r)%raw = grec(r)%raw
+        cycle
+    end select
+    if ( kind == 3 .and. nwl == 0 ) then
+      allocate( lrec(r)%raw(0) )
+    else
+      allocate( lrec(r)%raw(8*size(l)) )
+      lrec(r)%raw = transfer( l, lrec(r)%raw )
+    endif
+    deallocate( g, l )
+  enddo
+
+  call write_records( trim(dir)//'/restart', ngrec, lrec )
+end subroutine
+
+
+subroutine reconstruct_restart
+!
+! restart files of processor0..processor<nparts-1> -> one restart file of the global mesh (file name in partfile).
+!
+  implicit none
+  integer :: ip, r, k, j, n, kind, u, ios, ncl, nnl, nfil, nfbl, nfl, nrec0, nrecp, ib, nb, m, gf, nwl
+  character(len=64) :: dir
+  character(len=512) :: line
+  logical :: ok
+  type(rec_t), allocatable :: rec(:), rec0(:), out(:)
+  integer, allocatable :: cmap(:), fmap(:), lown(:), kinds(:)
+  integer, allocatable :: pcnt(:), pstart(:)
+  character(len=64), allocatable :: ptype(:)
+  real(dp), allocatable :: g(:,:), v(:)
+  real(dp), allocatable :: gf1(:), gf2(:), gf3(:)
+
+  call global_wall_numbers
+  if ( nc + nfb == nf ) then
+    write(*,'(a)') '  decomposeMesh: numTotal equals numFaces, the records of the restart file cannot be recognised by size'
+    stop
+  endif
+
+  allocate( kinds(0) )
+  do ip = 0, nparts-1
+    write(dir,'(a,i0)') 'processor', ip
+    call get_unit( u )
+    open( unit=u, file=trim(dir)//'/polyMesh/size', status='old', iostat=ios )
+    if ( ios /= 0 ) then
+      write(*,'(a)') '  decomposeMesh: '//trim(dir)//'/polyMesh/size not found'
+      stop
+    endif
+    read(u,*) nnl, ncl, nfil, nfbl, nfl
+    close(u)
+
+    allocate( cmap(ncl), fmap(nfl), lown(nfl) )
+    open( unit=u, file=trim(dir)//'/polyMesh/cellmap', status='old' )
+    read(u,'(a)') line
+    read(u,*) k
+    do k = 1, ncl
+      read(u,*) cmap(k)
+    enddo
+    close(u)
+    open( unit=u, file=trim(dir)//'/polyMesh/facemap', status='old' )
+    read(u,'(a)') line
+    read(u,*) k
+    do k = 1, nfl
+      read(u,*) fmap(k)
+    enddo
+    close(u)
+    open( unit=u, file=trim(dir)//'/polyMesh/owner', status='old' )
+    do k = 1, nfl
+      read(u,*) lown(k)
+    enddo
+    close(u)
+
+    ! Local patches
+    nb = 0
+    open( unit=u, file=trim(dir)//'/polyMesh/boundary', status='old' )
+    do
+      read(u,'(a)',iostat=ios) line
+      if ( ios /= 0 ) exit
+      line = adjustl(line)
+      if ( len_trim(line) == 0 .or. line(1:1) == '#' ) cycle
+      nb = nb + 1
+    enddo
+    allocate( ptype(nb), pcnt(nb), pstart(nb) )
+    rewind(u)
+    k = 0
+    do
+      read(u,'(a)',iostat=ios) line
+      if ( ios /= 0 ) exit
+      line = adjustl(line)
+      if ( len_trim(line) == 0 .or. line(1:1) == '#' ) cycle
+      k = k + 1
+      read(line,*) arg, ptype(k), pcnt(k), pstart(k)
+    enddo
+    close(u)
+    nwl = 0
+    do ib = 1, nb
+      if ( trim(ptype(ib)) == 'wall' ) nwl = nwl + pcnt(ib)
+    enddo
+
+    call read_records( trim(dir)//'/restart', nrecp, rec, ok )
+    if ( .not. ok ) then
+      write(*,'(a)') '  decomposeMesh: '//trim(dir)//'/restart not found'
+      stop
+    endif
+
+    if ( ip == 0 ) then
+      nrec0 = nrecp
+      allocate( out(nrec0), rec0(nrec0) )
+      deallocate( kinds )
+      allocate( kinds(nrec0) )
+      do r = 1, nrec0
+        n = size( rec(r)%raw )
+        kinds(r) = record_kind( n, ncl+nfl-nfil, nfl, nwl )
+        select case ( kinds(r) )
+          case ( 1 )
+            allocate( out(r)%raw(8*(nc+nfb)) )
+            out(r)%raw = 0
+          case ( 2 )
+            allocate( out(r)%raw(8*nf) )
+            out(r)%raw = 0
+          case ( 3 )
+            allocate( out(r)%raw(8*nwallG) )
+            out(r)%raw = 0
+          case default
+            allocate( out(r)%raw(n) )
+            out(r)%raw = rec(r)%raw
+        end select
+      enddo
+      allocate( gf1(nc+nfb), gf2(nf), gf3(max(nwallG,1)) )
+    elseif ( nrecp /= nrec0 ) then
+      write(*,'(a)') '  decomposeMesh: the restart files of the processes have different numbers of records'
+      stop
+    endif
+
+    do r = 1, nrec0
+      n = size( rec(r)%raw )
+      if ( record_kind( n, ncl+nfl-nfil, nfl, nwl ) /= kinds(r) ) then
+        write(*,'(a)') '  decomposeMesh: a record of '//trim(dir)//'/restart has a size that does not fit the mesh'
+        stop
+      endif
+      select case ( kinds(r) )
+        case ( 1 )
+          allocate( v(ncl+nfl-nfil) )
+          v = transfer( rec(r)%raw, v )
+          gf1 = transfer( out(r)%raw, gf1 )
+          do k = 1, ncl
+            gf1( cmap(k) ) = v(k)
+          enddo
+          do j = 1, nfl-nfil
+            gf = fmap(nfil+j)
+            if ( gf > nfi ) gf1( nc+gf-nfi ) = v(ncl+j)
+          enddo
+          deallocate( out(r)%raw )
+          allocate( out(r)%raw(8*(nc+nfb)) )
+          out(r)%raw = transfer( gf1, out(r)%raw )
+          deallocate( v )
+        case ( 2 )
+          allocate( v(nfl) )
+          v = transfer( rec(r)%raw, v )
+          gf2 = transfer( out(r)%raw, gf2 )
+          do k = 1, nfl
+            gf = fmap(k)
+            if ( gf > nfi .or. k <= nfil ) then
+              gf2(gf) = v(k)
+            elseif ( cmap(lown(k)) == own(gf) ) then
+              gf2(gf) = v(k)         ! process face: the side of the global owner
+            endif
+          enddo
+          deallocate( out(r)%raw )
+          allocate( out(r)%raw(8*nf) )
+          out(r)%raw = transfer( gf2, out(r)%raw )
+          deallocate( v )
+        case ( 3 )
+          if ( nwl > 0 ) then
+            allocate( v(nwl) )
+            v = transfer( rec(r)%raw, v )
+            gf3(1:nwallG) = transfer( out(r)%raw, gf3(1:nwallG) )
+            m = 0
+            do k = nfil+1, nfl
+              gf = fmap(k)
+              if ( gwall(gf) > 0 ) then
+                m = m + 1
+                gf3( gwall(gf) ) = v(m)
+              endif
+            enddo
+            deallocate( out(r)%raw )
+            allocate( out(r)%raw(8*nwallG) )
+            out(r)%raw = transfer( gf3(1:nwallG), out(r)%raw )
+            deallocate( v )
+          endif
+        case default
+      end select
+    enddo
+
+    deallocate( cmap, fmap, lown, ptype, pcnt, pstart, rec )
+  enddo
+
+  call write_records( trim(partfile), nrec0, out )
+  write(*,'(a,i0,a)') '  decomposeMesh: restart files of ', nparts, ' processes put together in '//trim(partfile)
+
+end subroutine
+
+
+subroutine colocate_ami
+!
+! All the cells that own a face of a patch of type 'ami' are moved to the part that holds most of them. The supermesh of the
+! AMI interface connects the cells of the two patches, which have to be in one subdomain (see doc/parallel_cappuccino.md).
+!
+  implicit none
+  integer :: ib, j, f, k, nami, best
+  integer, allocatable :: cnt(:)
+  logical, allocatable :: amicell(:)
+
+  allocate( amicell(nc), cnt(0:nparts-1) )
+  amicell = .false.
+  do ib = 1, nbnd
+    if ( trim(btype(ib)) /= 'ami' ) cycle
+    do j = 1, bnf(ib)
+      f = bstart(ib) + j
+      amicell(own(f)) = .true.
+    enddo
+  enddo
+  nami = count( amicell )
+  if ( nami == 0 ) return
+
+  cnt = 0
+  do k = 1, nc
+    if ( amicell(k) ) cnt(part(k)) = cnt(part(k)) + 1
+  enddo
+  best = maxloc( cnt, 1 ) - 1
+  do k = 1, nc
+    if ( amicell(k) ) part(k) = best
+  enddo
+
+  write(*,'(a,i0,a,i0,a,f6.2,a)') '  decomposeMesh: ', nami, ' cells at the AMI interface are in part ', best, ' (', &
+                                  100.0*real(nami)/real(nc), ' % of the cells)'
+
+end subroutine
+
 
 #ifdef METIS
 subroutine partition_metis
@@ -789,6 +1289,9 @@ subroutine write_subdomain(ip)
 
   ! Fields
   call write_fields( ip, dir, lcell, nproc_nb, pnb )
+
+  ! Restart file
+  if ( split_restart ) call split_restart_file( dir, ncl, nfil, nfl, gcell, lface, fdir )
 
   write(*,'(a,a,a,i8,a,i8,a,i7,a,i3,a)') '  ', trim(dir), ': cells ', ncl, ', faces ', nfl, &
                                          ', process faces ', nfl-nfil-sum(bloc), ' (', nproc_nb, ' neighbours)'

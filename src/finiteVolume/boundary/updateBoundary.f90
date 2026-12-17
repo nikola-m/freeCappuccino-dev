@@ -9,6 +9,7 @@ subroutine updateBoundary(phi)
   use types
   use parameters
   use geometry
+  use mpi_module, only: halo_exchange, fine_halo
 
   implicit none
 
@@ -71,5 +72,7 @@ subroutine updateBoundary(phi)
 
   enddo
 
+  ! Parallel run: refresh the values in halo cells (cells across the process boundaries)
+  if ( fine_halo%n > 0 ) call halo_exchange( fine_halo, phi )
 
 end subroutine

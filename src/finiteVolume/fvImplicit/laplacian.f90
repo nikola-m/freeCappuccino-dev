@@ -14,6 +14,7 @@ subroutine laplacian(mu,phi)
   use parameters
   use geometry
   use sparse_matrix
+  use mpi_module, only: halo_exchange, fine_halo
 
   implicit none
 
@@ -29,6 +30,7 @@ subroutine laplacian(mu,phi)
   real(dp) :: cap, can
   real(dp) :: nxf,nyf,nzf
   real(dp) :: are,dfn,dcoef
+  real(dp), dimension(:), allocatable :: muh   ! diffusivity with halo cell values (parallel run)
 
 
   ! Initialize matrix array
@@ -69,7 +71,29 @@ subroutine laplacian(mu,phi)
 
   ! Modify matrix coefficients to reflect presence of Boundary Conditions in PDE problem.
 
+  ! Process faces (parallel run): the neighbour is a halo cell, only the row of the owner cell is assembled
+  if ( fine_halo%n > 0 ) then
+    allocate( muh(numTotal) )
+    muh = 0.0_dp
+    muh(1:numCells) = mu
+    call halo_exchange( fine_halo, muh )
+    do ib=1,numBoundaries
+      if ( bctype(ib) /= 'process' ) cycle
+      do i=1,nfaces(ib)
+        iface = startFace(ib) + i
+        ijp = owner(iface)
+        ijn = iBndValueStart(ib) + i
+        call facefluxlaplacian(ijp, ijn, arx(iface), ary(iface), arz(iface), facint(iface), muh, cap, can)
+        a( kpro(iface-numInnerFaces) ) = can
+        a( diag(ijp) ) = a( diag(ijp) ) - can
+      enddo
+    enddo
+    deallocate( muh )
+  endif
+
   do ib=1,numBoundaries
+
+    if ( bctype(ib) == 'process' ) cycle
 
     !if ( bctype(ib) == '...') then
 
@@ -123,7 +147,7 @@ subroutine faceFluxLaplacian(ijp, ijn, arx, ary, arz, lambda, mu, cap, can)
   integer, intent(in) :: ijp, ijn
   real(dp), intent(in) :: arx, ary, arz
   real(dp), intent(in) :: lambda
-  real(dp), dimension(numCells), intent(in) :: mu
+  real(dp), dimension(*), intent(in) :: mu
   real(dp), intent(inout) :: cap, can
 
   ! Local variables

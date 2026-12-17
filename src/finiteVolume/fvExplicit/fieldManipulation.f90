@@ -38,10 +38,11 @@
 
 !***********************************************************************
 !
-pure function volumeWeightedAverage(U) result(wAvgU)
+function volumeWeightedAverage(U) result(wAvgU)
 !
 !***********************************************************************
     use geometry, only:numTotal,numCells,vol
+    use mpi_module, only: par_sum
 
     implicit none
 
@@ -65,7 +66,8 @@ pure function volumeWeightedAverage(U) result(wAvgU)
           sumvol = sumvol + vol(inp)
       enddo
     
-    wAvgU = wAvgU / sumvol
+    ! Parallel run: average over all subdomains (identity in a serial run)
+    wAvgU = par_sum( wAvgU ) / par_sum( sumvol )
 
 end function
 
@@ -94,6 +96,8 @@ function explDiv(u,v,w) result(div)
     real(dp) :: dfxe
     real(dp), dimension(3,numTotal) :: dUdxi,dvdxi,dWdxi
 
+    div = 0.0_dp
+
     ! Calculate cell-centered gradient
     !call updateBoundary(u,'boundary_region_name', zeroGrad/value/nGrad)
     call grad(u,dUdxi)
@@ -120,7 +124,7 @@ function explDiv(u,v,w) result(div)
       iface = numInnerFaces + i
       ijp = owner(iface)
       ijb = numCells + i
-      call faceDivBoundary(arx(iface), ary(iface), arz(iface), u(ijb),v(ijb),w(ijb), dfxe)   
+      call faceDivBoundary(arx(iface), ary(iface), arz(iface), bvalg(u,dUdxi,i,ijp),bvalg(v,dVdxi,i,ijp),bvalg(w,dWdxi,i,ijp), dfxe)
       div(ijp) = div(ijp) + dfxe
     enddo
 
@@ -154,6 +158,8 @@ function explDivFlmass(flmass,u,v,w) result(div)
     real(dp) :: dfxe
     real(dp), dimension(3,numTotal) ::  dUdxi,dvdxi,dWdxi
 
+    div = 0.0_dp
+
     ! Calculate cell-centered gradient
     !call updateBoundary(u,'boundary_region_name', zeroGrad/value/nGrad)
     call grad(u,dUdxi)
@@ -181,7 +187,7 @@ function explDivFlmass(flmass,u,v,w) result(div)
       iface = numInnerFaces + i
       ijp = owner(iface)
       ijb = numCells + i
-      call faceDivBoundary(arx(iface), ary(iface), arz(iface), u(ijb),v(ijb),w(ijb), dfxe)
+      call faceDivBoundary(arx(iface), ary(iface), arz(iface), bvalg(u,dUdxi,i,ijp),bvalg(v,dVdxi,i,ijp),bvalg(w,dWdxi,i,ijp), dfxe)
       div(ijp) = div(ijp) + flmass(iface) * dfxe
     enddo
 
@@ -226,6 +232,51 @@ end subroutine
 
 !***********************************************************************
 !
+function bval(f,i,ijp) result(fb)
+!
+!  Value of a field at the boundary face i (boundary face index): the boundary value, or, at a process face of a parallel run,
+!  the linear interpolation between the owner cell and the halo cell (the halo values must be up to date).
+!
+  use mpi_module, only: isproc
+  use geometry, only: numTotal, numCells, numInnerFaces, facint
+  implicit none
+  real(dp), dimension(numTotal), intent(in) :: f
+  integer, intent(in) :: i, ijp
+  real(dp) :: fb
+
+  if( isproc(i) ) then
+    fb = f(ijp) + facint(numInnerFaces+i)*( f(numCells+i) - f(ijp) )
+  else
+    fb = f(numCells+i)
+  endif
+
+end function
+
+
+function bvalg(f,dfdxi,i,ijp) result(fb)
+!
+!  Like bval, but at a process face of a parallel run the face value is interpolated with the same scheme as at the inner faces
+!  (the neighbour is the halo cell: values and gradients must be up to date, the halo cell centre is in xc(numCells+i)).
+!
+  use mpi_module, only: isproc
+  use geometry, only: numTotal, numCells, numInnerFaces, facint, xf, yf, zf
+  implicit none
+  real(dp), dimension(numTotal), intent(in) :: f
+  real(dp), dimension(3,numTotal), intent(in) :: dfdxi
+  integer, intent(in) :: i, ijp
+  real(dp) :: fb
+  integer :: iface
+
+  if( isproc(i) ) then
+    iface = numInnerFaces + i
+    fb = face_value( ijp, numCells+i, xf(iface), yf(iface), zf(iface), facint(iface), f, dfdxi, scheme )
+  else
+    fb = f(numCells+i)
+  endif
+
+end function
+
+
 subroutine faceDivBoundary(sx,sy,sz,uf,vf,wf,dfx)
 !
 !***********************************************************************
@@ -274,6 +325,9 @@ function average(u) result(aver)
     real(dp), dimension(3,numTotal) :: dUdxi
     real(dp), dimension(numCells) :: sumsf
 
+    aver = 0.0_dp
+    sumsf = 0.0_dp
+
     ! Calculate cell-centered gradient
     call grad(u,dUdxi)
 
@@ -303,7 +357,7 @@ function average(u) result(aver)
       ijb = numCells + i
 
       are = sqrt( arx(iface)**2 + ary(iface)**2 + arz(iface)**2 ) 
-      aver(ijp) = aver(ijp)+u(ijb)*are
+      aver(ijp) = aver(ijp)+bvalg(u,dUdxi,i,ijp)*are
       sumsf(ijp) = sumsf(ijp) + are
 
     enddo
@@ -364,7 +418,7 @@ function fieldInterpolate(u) result(ui)
   do i=1,numBoundaryFaces
     iface = numInnerFaces + i
     ijb = numCells + i
-    ui(iface) = u(ijb)
+    ui(iface) = bvalg(u,dUdxi,i,owner(iface))
   enddo
 
   deallocate(dUdxi)
@@ -402,6 +456,8 @@ function surfaceSum(u) result(ssum)
     real(dp) :: ui
     real(dp), dimension(3,numTotal) :: dUdxi
 
+    ssum = 0.0_dp
+
     ! Calculate cell-centered gradient
     call grad(u,dUdxi)
 
@@ -424,7 +480,7 @@ function surfaceSum(u) result(ssum)
       if = numInnerFaces + i
       ijp = owner(if)
       ijb = numCells + i
-      ssum(ijp) = ssum(ijp)+u(ijb)
+      ssum(ijp) = ssum(ijp)+bvalg(u,dUdxi,i,ijp)
     enddo
 
 end function
@@ -461,6 +517,8 @@ function surfaceIntegrate(u) result(ssum)
     real(dp) :: ui
     real(dp), dimension(3,numTotal) :: dUdxi
 
+    ssum = 0.0_dp
+
     ! Calculate cell-centered gradient
     call grad(u,dUdxi)
 
@@ -485,7 +543,7 @@ function surfaceIntegrate(u) result(ssum)
       if = numInnerFaces + i
       ijp = owner(if)
       ijb = numCells + i
-      ssum(ijp) = ssum(ijp)+u(ijb)
+      ssum(ijp) = ssum(ijp)+bvalg(u,dUdxi,i,ijp)
     enddo
 
     ! Divide by cell volume

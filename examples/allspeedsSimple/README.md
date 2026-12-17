@@ -56,5 +56,5 @@ With `compressible = F` the density is constant and the algorithm reduces to cla
 | bump, M = 0.85, t = 4.2 % (transonic, `asimple_beta = 0`, CFL 3) | supersonic pocket and shock at x = 1.89-1.93 (90 % chord): max Mach 1.332 (coupled 1.345), wall p/p_inf min 0.546 (0.535); the run stops at the iteration limit (6000); the shock position moves by a cell, the p' residual stalls at 0.03-0.1 (not converged to machine precision) |
 | bump, M = 1.4, t = 4 % (supersonic, `compinlet`/`compoutlet`) | converged to tolerance in 2537 iterations; wall p/p_inf at the leading edge 1.58 (sharp wedge of 9.15 deg: oblique shock theory 1.68 - the arc expands the flow at once, not comparable to better than ~10 %), max Mach 1.65. The coupled solver was started on the same mesh but did not finish in the time limit: no comparison |
 
-Known limits: see section 9 of the technical documentation (no periodic boundaries, no CN/BDF3 with `compressible`, steady NACA stalls
+Known limits: see section 9 of the technical documentation (no CN/BDF3 with `compressible`, steady NACA stalls
 at a residual of 1e-2, fixed-U inlets only for low Mach numbers, the compressible wall functions were verified in a stand-alone test but NOT in a compressible CFD case, heat flux of the wall functions not passed to the energy equation).

@@ -34,7 +34,7 @@ the initial residual is the L1 mass imbalance and is stored in `resor(4)`.
 
 ## Boundary conditions used
 `inlet` - U and T prescribed, flux `rho_b U_b.S` (explicit) | `outlet` - zero gradient, `rho_P U_P.S` with `p'` coupling (compressible) or flux scaling (incompressible)
-| `pressure` - fixed p, Rhie-Chow boundary flux | `wall`, `symmetry`, `empty` - no flux | `periodic` - not supported (stop).
+| `pressure` - fixed p, Rhie-Chow boundary flux | `wall`, `symmetry`, `empty` - no flux | `periodic` - like an inner face (translational periodicity).
 
 ## Wall functions
 | value | law | needs |

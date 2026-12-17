@@ -65,6 +65,7 @@ module simple_allspeeds
   use gradients
   use linear_solvers
   use faceflux_mass
+  use mpi_module, only: parallel, abort_run, halo_exchange, fine_halo, par_sum, par_any, global_cell_value
   use nablap, only: gradp_and_sources
   use velocity, only: calcuvw, calcU, updateVelocityAtBoundary
   use allspeeds, only: as_init, as_time_levels, as_ready, update_density, den_o, den_oo, tc0, tc1, tc2, speed_of_sound_sq
@@ -145,7 +146,8 @@ subroutine setup_simple_allspeeds
     stop
   endif
 
-  allocate( capf(numInnerFaces+numPeriodic), cvP(numInnerFaces+numPeriodic), cvN(numInnerFaces+numPeriodic) )
+  allocate( capf(numInnerFaces+numPeriodic+numProcFaces), cvP(numInnerFaces+numPeriodic+numProcFaces), &
+            cvN(numInnerFaces+numPeriodic+numProcFaces) )
   allocate( cvB(max(numBoundaryFaces,1)), capB(max(numBoundaryFaces,1)), wsum(numCells) )
   capf = 0.0_dp;  cvP = 0.0_dp;  cvN = 0.0_dp;  cvB = 0.0_dp;  capB = 0.0_dp
 
@@ -194,6 +196,20 @@ subroutine calcp_allspeeds
   su = 0.0_dp
   wsum = 0.0_dp
 
+  ! Parallel run: halo values of the fields used in the Rhie-Chow interpolation and the density/pressure coupling
+  if ( fine_halo%n > 0 ) then
+    call halo_exchange( fine_halo, u )
+    call halo_exchange( fine_halo, v )
+    call halo_exchange( fine_halo, w )
+    call halo_exchange( fine_halo, p )
+    call halo_exchange( fine_halo, den )
+    call halo_exchange( fine_halo, apu )
+    call halo_exchange( fine_halo, apv )
+    call halo_exchange( fine_halo, apw )
+    call halo_exchange( fine_halo, dPdxi )
+    if ( compressible ) call halo_exchange( fine_halo, T )
+  endif
+
   !
   ! > Inner faces: Rhie-Chow mass flux, matrix coefficients
   !
@@ -236,6 +252,22 @@ subroutine calcp_allspeeds
   !
 
   ! Incompressible: scaled mass flow at outlet (global continuity)
+  ! Process faces (parallel run): the neighbour is the halo cell, only the owner row is assembled.
+  ! The neighbouring process computes the same coefficients independently and the opposite mass flux.
+  l = numInnerFaces + numPeriodic
+  do ib = 1, numBoundaries
+    if ( bctype(ib) /= 'process' ) cycle
+    do i = 1, nfaces(ib)
+      iface = startFace(ib) + i
+      ijp = owner(iface)
+      ijn = iBndValueStart(ib) + i
+      l = l + 1
+      call facefluxmass2( iface, ijp, ijn, arx(iface), ary(iface), arz(iface), facint(iface), cap, can, flmass(iface) )
+      call add_face( l, ijp, ijn, facint(iface), arx(iface), ary(iface), arz(iface), cap, flmass(iface), &
+                     kpro(iface-numInnerFaces) )
+    end do
+  end do
+
   if ( .not.compressible .and. .not.const_mflux ) call adjustMassFlow
 
   cvB = 0.0_dp
@@ -341,7 +373,7 @@ subroutine calcp_allspeeds
     end do
   endif
 
-  if ( ltest ) write(6,'(19x,a,1pe10.3)') ' Initial sum  =', sum(su)
+  if ( ltest ) write(6,'(19x,a,1pe10.3)') ' Initial sum  =', par_sum( sum(su) )
 
 
   ! Multiple pressure corrections loop (non-orthogonality) ***********************************************
@@ -355,6 +387,7 @@ subroutine calcp_allspeeds
       call asimple_amg_solve( numCells, ia, ja, a, su, pp, asimple_tolRelP, asimple_tolAbsP, asimple_maxitP, res0, res, its )
       resor(4) = res0
       nits_amg = its
+      call halo_exchange( fine_halo, pp )
       write(*,'(2x,a,1pe10.3,a,1pe10.3,a,i0)') 'AMG-FGMRES:  Solving for p, Initial residual = ', res0, &
                                                 ', Final residual = ', res, ', No Iterations ', its
     else
@@ -368,6 +401,19 @@ subroutine calcp_allspeeds
       ijp = owner(iface)
       ijn = neighbour(iface)
       flmass(iface) = flmass(iface) + capf(iface)*( pp(ijn)-pp(ijp) ) + cvP(iface)*pp(ijp) + cvN(iface)*pp(ijn)
+    enddo
+
+    ! Process faces: pp in halo cells was exchanged at the end of the linear solver
+    l = numInnerFaces + numPeriodic
+    do ib = 1, numBoundaries
+      if ( bctype(ib) /= 'process' ) cycle
+      do i = 1, nfaces(ib)
+        iface = startFace(ib) + i
+        ijp = owner(iface)
+        ijn = iBndValueStart(ib) + i
+        l = l + 1
+        flmass(iface) = flmass(iface) + capf(l)*( pp(ijn)-pp(ijp) ) + cvP(l)*pp(ijp) + cvN(l)*pp(ijn)
+      enddo
     enddo
 
     l = numInnerFaces
@@ -422,22 +468,17 @@ subroutine calcp_allspeeds
     !
     ! Correct velocity components, pressure and density
     !
-    ppref = pp(pRefCell)
-    do ib = 1, numBoundaries
-      if ( bctype(ib) == 'pressure' ) then
-        ppref = 0.0_dp
-        exit
-      endif
-    enddo
+    ppref = global_cell_value( pp, pRefCell )
+    if ( par_any( any( bctype(1:numBoundaries) == 'pressure' ) ) ) ppref = 0.0_dp
     ! Compressible flow: the level of pressure is set by the equation of state and density, no reference
     if ( compressible ) ppref = 0.0_dp
 
     ! su,sv,sw = sum_f {-p'}_f S_fi
     call gradp_and_sources( pp )
 
-    u(1:numCells) = u(1:numCells) + su*apu
-    v(1:numCells) = v(1:numCells) + sv*apv
-    w(1:numCells) = w(1:numCells) + sw*apw
+    u(1:numCells) = u(1:numCells) + su*apu(1:numCells)
+    v(1:numCells) = v(1:numCells) + sv*apv(1:numCells)
+    w(1:numCells) = w(1:numCells) + sw*apw(1:numCells)
     p(1:numCells) = p(1:numCells) + asimple_urfP*( pp(1:numCells) - ppref )
 
     if ( compressible ) call update_density
@@ -461,6 +502,18 @@ subroutine calcp_allspeeds
         su(ijp) = su(ijp) - fmcor
         su(ijn) = su(ijn) + fmcor
       enddo
+      do ib = 1, numBoundaries
+        if ( bctype(ib) /= 'process' ) cycle
+        do i = 1, nfaces(ib)
+          iface = startFace(ib) + i
+          ijp = owner(iface)
+          ijn = iBndValueStart(ib) + i
+          call fluxmc2( ijp, ijn, arx(iface), ary(iface), arz(iface), fmcor )
+          flmass(iface) = flmass(iface) + fmcor
+          su(ijp) = su(ijp) - fmcor
+        enddo
+      enddo
+
       iPer = 0
       do ib = 1, numBoundaries
         if ( bctype(ib) /= 'periodic' ) cycle
@@ -495,7 +548,7 @@ subroutine calcp_allspeeds
 end subroutine
 
 
-subroutine add_face( l, ijp, ijn, lam, sx, sy, sz, cap, fm )
+subroutine add_face( l, ijp, ijn, lam, sx, sy, sz, cap, fm, kp )
 !
 !  Contribution of a face between cells ijp and ijn (inner or periodic, matrix index l) to the p' equation.
 !  On input: central-density Rhie-Chow mass flux fm and coefficient cap; on output the values with the blended density.
@@ -504,6 +557,7 @@ subroutine add_face( l, ijp, ijn, lam, sx, sy, sz, cap, fm )
   integer, intent(in) :: l, ijp, ijn
   real(dp), intent(in) :: lam, sx, sy, sz
   real(dp), intent(inout) :: cap, fm
+  integer, intent(in), optional :: kp   ! process face: matrix index of the (owner,halo) element; only the owner row is set
 
   integer :: k
   real(dp) :: rhoc, rhoup, rhof, Vf, are, Tf, c2, Mf, beta, CP, CN, hP
@@ -527,7 +581,7 @@ subroutine add_face( l, ijp, ijn, lam, sx, sy, sz, cap, fm )
     rhof = beta*rhoc + (1.0_dp-beta)*rhoup
 
     wsum(ijp) = wsum(ijp) + abs(Vf) + are*sqrt(c2)
-    wsum(ijn) = wsum(ijn) + abs(Vf) + are*sqrt(c2)
+    if ( ijn <= numCells ) wsum(ijn) = wsum(ijn) + abs(Vf) + are*sqrt(c2)
 
     ! Flux and diffusion coefficient with the blended density
     fm = rhof*Vf
@@ -547,6 +601,15 @@ subroutine add_face( l, ijp, ijn, lam, sx, sy, sz, cap, fm )
   capf(l) = cap
 
   ! m' = cap (p'_N - p'_P) + cvP p'_P + cvN p'_N
+  if ( present(kp) ) then
+    ! Process face: the halo cell has no row on this process
+    a(kp) = a(kp) + cap + cvN(l)
+    k = diag(ijp)
+    a(k) = a(k) - cap + cvP(l)
+    su(ijp) = su(ijp) - fm
+    return
+  endif
+
   ! (icell,jcell) matrix element:
   k = icell_jcell_csr_index(l)
   a(k) = a(k) + cap + cvN(l)
@@ -700,7 +763,8 @@ subroutine report_boundary_mass_flow
   enddo
   dmdt = 0.0_dp
   if ( compressible .and. ltransient ) &
-    dmdt = sum( ( tc0*den(1:numCells) - tc1*den_o(1:numCells) + tc2*den_oo(1:numCells) )*vol )/timestep
+    dmdt = par_sum( sum( ( tc0*den(1:numCells) - tc1*den_o(1:numCells) + tc2*den_oo(1:numCells) )*vol(1:numCells) ) )/timestep
+  fin = par_sum( fin ); fout = par_sum( fout ); fpr = par_sum( fpr )
   write(*,'(2x,a,3(1pe11.3),a,2(1pe11.3))') 'mass flow in (inlet/outlet/pressure) =', fin, fout, fpr, &
                                              ',  net inflow, d(mass)/dt =', fin+fout+fpr, dmdt
 

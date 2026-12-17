@@ -15,6 +15,7 @@ module turbulence_registry
 !   A new model is added by one 'case' block below.
 !
 use types, only: dp
+use mpi_module, only: abort_run
 use parameters, only: lasm
 use TurbModelData
 use k_epsilon_std
@@ -207,7 +208,7 @@ subroutine select_turbulence_model
 
     case default
       write(*,'(3a)') ' *** Unknown turbulence model: "', trim(TurbModel%name), '". See turbulence_registry.f90 for the list.'
-      stop
+      call abort_run('unknown turbulence model')
 
   end select
 

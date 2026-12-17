@@ -46,6 +46,7 @@ module curvature_sensor
   use geometry
   use variables
   use gradients
+  use mpi_module, only: halo_exchange, fine_halo, isproc, par_sum, par_max, par_min
 
   implicit none
 
@@ -91,6 +92,7 @@ subroutine setup
   do ib=1,numBoundaries
     if ( bctype(ib) == 'empty' ) nd = 2
   enddo
+  nd = par_min( nd )
 
   do i=1,numInnerFaces
     ijp = owner(i); ijn = neighbour(i)
@@ -105,8 +107,25 @@ subroutine setup
     ie(ijn) = ie(ijn) + wn(i)*dp_f*dn_f
   enddo
 
+  ! Process faces (parallel run): the neighbour is the halo cell, only the owner side of the stencil is accumulated
   do ib=1,numBoundaries
-    if ( bctype(ib) == 'empty' ) cycle
+    if ( bctype(ib) /= 'process' ) cycle
+    do i=1,nfaces(ib)
+      iface = startFace(ib) + i
+      ijp = owner(iface)
+      ijn = iBndValueStart(ib) + i
+      a = sqrt( arx(iface)**2 + ary(iface)**2 + arz(iface)**2 )
+      rp = (/ xf(iface)-xc(ijp), yf(iface)-yc(ijp), zf(iface)-zc(ijp) /)
+      rn = (/ xf(iface)-xc(ijn), yf(iface)-yc(ijn), zf(iface)-zc(ijn) /)
+      dp_f = sqrt(sum(rp**2)); dn_f = sqrt(sum(rn**2))
+      wb(iface) = a/dp_f
+      sumA(ijp) = sumA(ijp) + wb(iface);  rbar(:,ijp) = rbar(:,ijp) + wb(iface)*rp;  r2(ijp) = r2(ijp) + wb(iface)*dp_f**2
+      ie(ijp) = ie(ijp) + wb(iface)*dp_f*dn_f
+    enddo
+  enddo
+
+  do ib=1,numBoundaries
+    if ( bctype(ib) == 'empty' .or. bctype(ib) == 'process' ) cycle
     do i=1,nfaces(ib)
       iface = startFace(ib) + i
       ijp = owner(iface)
@@ -136,13 +155,18 @@ subroutine curvature_sensor_update
 !
   implicit none
   integer :: i, ib, ijp, ijn, iface, ijb, inp
-  real(dp) :: a, uf, vf, wf, s, st, lapmag, umag
+  real(dp) :: a, uf, vf, wf, s, st, lapmag, umag, xmax
+  integer :: nc1, nc2, ncg
   real(dp), dimension(:,:), allocatable :: su
 
   if ( .not. ready ) call setup
 
   allocate( su(3,numCells) )
   su = 0.0_dp
+
+  call halo_exchange( fine_halo, u )
+  call halo_exchange( fine_halo, v )
+  call halo_exchange( fine_halo, w )
 
   do i=1,numInnerFaces
     ijp = owner(i); ijn = neighbour(i)
@@ -154,7 +178,20 @@ subroutine curvature_sensor_update
   enddo
 
   do ib=1,numBoundaries
-    if ( bctype(ib) == 'empty' ) cycle
+    if ( bctype(ib) /= 'process' ) cycle
+    do i=1,nfaces(ib)
+      iface = startFace(ib) + i
+      ijn = iBndValueStart(ib) + i
+      ijp = owner(iface)
+      uf = u(ijp) + (u(ijn)-u(ijp))*facint(iface)
+      vf = v(ijp) + (v(ijn)-v(ijp))*facint(iface)
+      wf = w(ijp) + (w(ijn)-w(ijp))*facint(iface)
+      su(1,ijp) = su(1,ijp) + wb(iface)*uf; su(2,ijp) = su(2,ijp) + wb(iface)*vf; su(3,ijp) = su(3,ijp) + wb(iface)*wf
+    enddo
+  enddo
+
+  do ib=1,numBoundaries
+    if ( bctype(ib) == 'empty' .or. bctype(ib) == 'process' ) cycle
     do i=1,nfaces(ib)
       iface = startFace(ib) + i
       ijb = iBndValueStart(ib) + i
@@ -199,9 +236,12 @@ subroutine curvature_sensor_update
   deallocate( su )
 
   ncalls = ncalls + 1
-  if ( mod(ncalls,50) == 1 ) &
-    write(*,'(a,f6.2,a,f6.2,a,es10.3)') '  Curvature sensor: cells with f_kappa > 0.5: ',100.0_dp*count(fkappa>0.5_dp)/numCells, &
-          ' %,  f_kappa > 0.05: ',100.0_dp*count(fkappa>0.05_dp)/numCells,' %,  max Xi: ',maxval(xi_sensor)
+  if ( mod(ncalls,50) == 1 ) then
+    nc1 = par_sum( count(fkappa>0.5_dp) );  nc2 = par_sum( count(fkappa>0.05_dp) );  ncg = par_sum( numCells )
+    xmax = par_max( maxval(xi_sensor) )
+    write(*,'(a,f6.2,a,f6.2,a,es10.3)') '  Curvature sensor: cells with f_kappa > 0.5: ',100.0_dp*nc1/ncg, &
+          ' %,  f_kappa > 0.05: ',100.0_dp*nc2/ncg,' %,  max Xi: ',xmax
+  endif
 
 end subroutine
 
@@ -231,7 +271,18 @@ subroutine pm_laplacian_scalar( phi, dphidxi, lap )
   enddo
 
   do ib=1,numBoundaries
-    if ( bctype(ib) == 'empty' ) cycle
+    if ( bctype(ib) /= 'process' ) cycle
+    do i=1,nfaces(ib)
+      iface = startFace(ib) + i
+      ijb = iBndValueStart(ib) + i
+      ijp = owner(iface)
+      pf = phi(ijp) + (phi(ijb)-phi(ijp))*facint(iface)
+      lap(ijp) = lap(ijp) + wb(iface)*pf
+    enddo
+  enddo
+
+  do ib=1,numBoundaries
+    if ( bctype(ib) == 'empty' .or. bctype(ib) == 'process' ) cycle
     do i=1,nfaces(ib)
       iface = startFace(ib) + i
       ijb = iBndValueStart(ib) + i

@@ -57,6 +57,7 @@ subroutine calculate_concentration_field
   use gradients
   use linear_solvers
   use moving_mesh, only: vol_unsteady
+  use mpi_module, only: halo_exchange, fine_halo, par_min, par_max
   
   implicit none
 
@@ -81,6 +82,13 @@ subroutine calculate_concentration_field
   if ( schmidtCon > 0.0_dp ) prl = 1.0_dp/schmidtCon
 
 ! Calculate gradient: 
+  ! Parallel run: halo cell values of fields used for the face fluxes
+  if ( fine_halo%n > 0 ) then
+    call halo_exchange( fine_halo, Con )
+    call halo_exchange( fine_halo, vis )
+    call halo_exchange( fine_halo, den )
+  endif
+
   call grad(Con,dCondxi)
 
 ! Initialize matrix and source arrays
@@ -163,6 +171,27 @@ subroutine calculate_concentration_field
     su(ijp) = su(ijp) + suadd
     su(ijn) = su(ijn) - suadd 
 
+  enddo
+
+  ! Process faces (parallel run): the neighbour is a halo cell, only the row of the owner cell is assembled.
+  do ib=1,numBoundaries
+    if ( bctype(ib) /= 'process' ) cycle
+    do i=1,nfaces(ib)
+      iface = startFace(ib) + i
+      ijp = owner(iface)
+      ijn = iBndValueStart(ib) + i
+
+      dcoef = viscos*prl+( ( vis(ijp) + (vis(ijn)-vis(ijp))*facint(iface) ) - viscos )*prtr
+
+      call facefluxsc( iface, ijp, ijn, &
+                       xf(iface), yf(iface), zf(iface), arx(iface), ary(iface), arz(iface), &
+                       flmass(iface), facint(iface), gam, cSchemeCon,  &
+                       Con, dCondxi, dcoef, cap, can, suadd )
+
+      a( kpro(iface-numInnerFaces) ) = can
+      a( diag(ijp) ) = a( diag(ijp) ) - can
+      su(ijp) = su(ijp) + suadd
+    enddo
   enddo
 
 
@@ -327,6 +356,18 @@ subroutine calculate_concentration_field
 
     enddo
 
+    ! Process faces (parallel run)
+    if ( fine_halo%n > 0 ) then
+      call halo_exchange( fine_halo, Cono )
+      do ib=1,numBoundaries
+        if ( bctype(ib) /= 'process' ) cycle
+        do i=1,nfaces(ib)
+          iface = startFace(ib) + i
+          su(owner(iface)) = su(owner(iface)) - a( kpro(iface-numInnerFaces) )*Cono( iBndValueStart(ib) + i )
+        enddo
+      enddo
+    endif
+
     do ijp=1,numCells
       apotime=den(ijp)*vol(ijp)/timestep
       if ( porous ) apotime = apotime*por_storage(ijp)
@@ -365,8 +406,8 @@ subroutine calculate_concentration_field
   call updateBoundary( Con )
 
 ! Report range of scalar values and clip if negative
-  fimin = minval( Con(1:numCells))
-  fimax = maxval( Con(1:numCells))
+  fimin = par_min( minval( Con(1:numCells)) )
+  fimax = par_max( maxval( Con(1:numCells)) )
   
   write(6,'(2x,es11.4,a,es11.4)') fimin,' <= Concentration <= ',fimax
 

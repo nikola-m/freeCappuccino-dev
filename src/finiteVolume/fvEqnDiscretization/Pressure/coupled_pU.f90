@@ -87,6 +87,7 @@ module coupled_pU
   use allspeeds
   use implicit_bc_compressible, only: bckind, bc_setup, bc_prepare_face, bc_apply_face, bc_post_solve_face, &
                                       bc_pressure_implicit, bc_is_riemann, bc_riemann_momentum, BCK_DEFAULT
+  use mpi_module, only: parallel, abort_run, halo_exchange, fine_halo, par_sum, par_any, global_cell_value, local_cell
   use block_amg, only: amg_hierarchy, amg_setup, amg_fgmres, amg_verbose, amg_smoother, amg_cycle, &
                        amg_theta, amg_coarse_size, amg_nu1, amg_nu2, amg_ccf, amg_max_levels
 
@@ -146,6 +147,8 @@ module coupled_pU
   logical, save :: first_call = .true.
   logical, save :: has_pressure_bnd = .false.
   logical, save :: has_outlet = .false.
+  integer, save :: ncf_loc = 0          ! number of inner + periodic faces (the process faces follow them in the face lists)
+  integer, save :: pRefLoc = 0          ! local index of the reference cell (0 if it belongs to another process)
   integer, save :: nouter = 0
   real(dp), save :: pref_value = 0.0_dp
 
@@ -166,6 +169,8 @@ subroutine setup_coupled
     write(*,'(a)') 'Fatal error: compressible block-coupled p-U solver supports only BDF1/2 or steady state.'
     stop
   endif
+  if ( parallel .and. cpl_rcInteriorOnly ) &
+    call abort_run( 'block-coupled p-U: rcInteriorOnly is not parallelised yet' )
   if ( pscheme /= 'linear' .and. pscheme /= 'central' ) then
     write(*,'(a)') 'Fatal error: block-coupled p-U solver supports only linear pressure interpolation (pscheme).'
     stop
@@ -175,13 +180,21 @@ subroutine setup_coupled
     if ( bctype(ib) == 'pressure' ) has_pressure_bnd = .true.
     if ( bctype(ib) == 'outlet' )   has_outlet = .true.
   enddo
+  has_pressure_bnd = par_any( has_pressure_bnd )
+  has_outlet       = par_any( has_outlet )
+  pRefLoc = local_cell( pRefCell )
 
   allocate( bval(4,4,nnz), rhsb(4,numCells), solb(4,numCells) )
+  ! Fortran does not short-circuit .and.: the kind array has to exist also when the compressible BCs are not used
+  if ( .not. allocated(bckind) ) then
+    allocate( bckind(numBoundaries) )
+    bckind = BCK_DEFAULT
+  endif
   call setup_coupled_faces
   allocate( Ef(ncf), Eb(numBoundaryFaces) )
   Ef = 0.0_dp
   Eb = 0.0_dp
-  pref_value = p(pRefCell)
+  pref_value = global_cell_value( p, pRefCell )
 
   ! > This segment adds robustness for bad meshes like in real aneurism case,
   if ( cpl_rcInteriorOnly ) then
@@ -234,7 +247,8 @@ subroutine setup_coupled_faces
   integer :: i, ib, iper, ic, iface, iftw
   real(dp) :: sx, sy, sz, are2, fx, fy, fz, tn
 
-  ncf = numInnerFaces + numPeriodic
+  ncf_loc = numInnerFaces + numPeriodic
+  ncf = ncf_loc + numProcFaces
   allocate( icP(ncf), icN(ncf), icF(ncf), icT(ncf), clam(ncf), cdv(3,ncf), cDf(ncf), ctP(3,ncf), ctN(3,ncf) )
   allocate( coupled_patch(numBoundaries) )
 
@@ -273,6 +287,23 @@ subroutine setup_coupled_faces
   enddo
 
   ! Tangential offsets P' - P = (f-P) - ((f-P).n) n ,  N' - N  likewise (face centre of the twin side for N)
+  ! Faces between subdomains: the neighbour is the halo cell (storage slot after the cells), only the owner row is assembled.
+  ic = ncf_loc
+  do ib=1,numBoundaries
+    if ( bctype(ib) /= 'process' ) cycle
+    do i=1,nfaces(ib)
+      iface = startFace(ib) + i
+      ic = ic + 1
+      icP(ic) = owner(iface);  icN(ic) = iBndValueStart(ib) + i
+      icF(ic) = iface;         icT(ic) = -1
+      clam(ic) = facint(iface)
+      cdv(1,ic) = xc(icN(ic))-xc(icP(ic))
+      cdv(2,ic) = yc(icN(ic))-yc(icP(ic))
+      cdv(3,ic) = zc(icN(ic))-zc(icP(ic))
+      cDf(ic) = Df(iface)
+    enddo
+  enddo
+
   do ic=1,ncf
     iface = icF(ic)
     iftw = iface
@@ -340,6 +371,8 @@ subroutine scale_outlet_flux
     enddo
   enddo
 
+  flowo = par_sum( flowo )
+
   if ( flowo > 1.0e-6_dp*abs(flomas) ) then
 
     fac = flomas/flowo
@@ -377,7 +410,7 @@ subroutine calc_coupled_pU
   real(dp) :: ui, vi, wi
   real(dp) :: capv, Evv, rhou, Cu, rhoc, Mf2, beta, Cc, rb, Cb, vnb, dp_new, cf2, dtau, cflnow
   real(dp) :: wpn, cpf
-  logical :: rebuild, need_pin
+  logical :: rebuild, need_pin, lp
 
   if ( first_call ) call setup_coupled
 
@@ -437,6 +470,17 @@ subroutine calc_coupled_pU
   enddo
 
   ! Porous zones: off-diagonal parts of the resistance tensor, implicit in the 3x3 velocity blocks.
+  call halo_exchange( fine_halo, apu )
+  call halo_exchange( fine_halo, apv )
+  call halo_exchange( fine_halo, apw )
+  call halo_exchange( fine_halo, u )
+  call halo_exchange( fine_halo, v )
+  call halo_exchange( fine_halo, w )
+  call halo_exchange( fine_halo, p )
+  call halo_exchange( fine_halo, den )
+  call halo_exchange( fine_halo, dPdxi )
+  if ( compressible ) call halo_exchange( fine_halo, T )
+
   if ( porous ) call por_coupled_block( bval )
 
   !
@@ -451,8 +495,14 @@ subroutine calc_coupled_pU
 
     sx = arx(icF(i)); sy = ary(icF(i)); sz = arz(icF(i))
 
-    k1 = icell_jcell_csr_index(i)    ! (P,N)
-    k2 = jcell_icell_csr_index(i)    ! (N,P)
+    lp = ( icT(i) < 0 )              ! process face: only the owner row is assembled here
+    if ( lp ) then
+      k1 = kpro( icF(i)-numInnerFaces )
+      k2 = 0
+    else
+      k1 = icell_jcell_csr_index(i)  ! (P,N)
+      k2 = jcell_icell_csr_index(i)  ! (N,P)
+    endif
 
     ! --- Momentum: + sum_f p_f S_f  on owner,  - sum_f p_f S_f on neighbour,  p_f = (1-wpn) p_P + wpn p_N + cpf
     !     (linear interpolation; body force weighted at faces of porous cells, cpf lagged)
@@ -475,6 +525,7 @@ subroutine calc_coupled_pU
     bval(2,4,k1) = bval(2,4,k1) + wpn*sy
     bval(3,4,k1) = bval(3,4,k1) + wpn*sz
 
+    if ( .not. lp ) then
     bval(1,4,diag(ijn)) = bval(1,4,diag(ijn)) - wpn*sx
     bval(2,4,diag(ijn)) = bval(2,4,diag(ijn)) - wpn*sy
     bval(3,4,diag(ijn)) = bval(3,4,diag(ijn)) - wpn*sz
@@ -482,6 +533,7 @@ subroutine calc_coupled_pU
     bval(1,4,k2) = bval(1,4,k2) - (1.0_dp-wpn)*sx
     bval(2,4,k2) = bval(2,4,k2) - (1.0_dp-wpn)*sy
     bval(3,4,k2) = bval(3,4,k2) - (1.0_dp-wpn)*sz
+    endif
 
     ! --- Continuity
     Dpu  = lam*vol(ijn)*apu(ijn) + (1.0_dp-lam)*vol(ijp)*apu(ijp)
@@ -522,7 +574,7 @@ subroutine calc_coupled_pU
       ! face wave speed  (|Vn| + c |S|)/2 for the pseudo time step
       cf2 = 0.5_dp*( abs(Vs(i)) + sqrt( speed_of_sound_sq( T(ijp)*(1.0_dp-lam)+T(ijn)*lam )*( sx*sx+sy*sy+sz*sz ) ) )
       wsum(ijp) = wsum(ijp) + cf2
-      wsum(ijn) = wsum(ijn) + cf2
+      if ( .not. lp ) wsum(ijn) = wsum(ijn) + cf2
 
       dene = rhou
       cap  = rhou*capv                       ! < 0
@@ -542,6 +594,7 @@ subroutine calc_coupled_pU
     rhsb(4,ijp) = rhsb(4,ijp) - Ef(i)
 
     ! neighbour row ( - mdot_f )
+    if ( .not. lp ) then
     bval(4,1,diag(ijn)) = bval(4,1,diag(ijn)) - dene*lam*sx
     bval(4,2,diag(ijn)) = bval(4,2,diag(ijn)) - dene*lam*sy
     bval(4,3,diag(ijn)) = bval(4,3,diag(ijn)) - dene*lam*sz
@@ -551,18 +604,19 @@ subroutine calc_coupled_pU
     bval(4,4,diag(ijn)) = bval(4,4,diag(ijn)) - cap
     bval(4,4,k2)        = bval(4,4,k2)        + cap
     rhsb(4,ijn) = rhsb(4,ijn) + Ef(i)
+    endif
 
     if ( compressible ) then
       ! pressure-density coupling  Vs C_up (p_up - p_up*)  and the deferred density correction
       if ( Vs(i) >= 0.0_dp ) then
         bval(4,4,diag(ijp)) = bval(4,4,diag(ijp)) + Vs(i)*Cu
-        bval(4,4,k2)        = bval(4,4,k2)        - Vs(i)*Cu
+        if ( .not. lp ) bval(4,4,k2) = bval(4,4,k2) - Vs(i)*Cu
       else
         bval(4,4,k1)        = bval(4,4,k1)        + Vs(i)*Cu
-        bval(4,4,diag(ijn)) = bval(4,4,diag(ijn)) - Vs(i)*Cu
+        if ( .not. lp ) bval(4,4,diag(ijn)) = bval(4,4,diag(ijn)) - Vs(i)*Cu
       endif
       rhsb(4,ijp) = rhsb(4,ijp) + Vs(i)*rhou - Edc(i)
-      rhsb(4,ijn) = rhsb(4,ijn) - Vs(i)*rhou + Edc(i)
+      if ( .not. lp ) rhsb(4,ijn) = rhsb(4,ijn) - Vs(i)*rhou + Edc(i)
     endif
 
   enddo
@@ -574,7 +628,7 @@ subroutine calc_coupled_pU
 
   do ib=1,numBoundaries
 
-    if ( coupled_patch(ib) ) cycle      ! periodic faces were treated together with the inner faces
+    if ( coupled_patch(ib) .or. bctype(ib) == 'process' ) cycle  ! periodic and process faces: treated with the inner faces
 
     do i=1,nfaces(ib)
 
@@ -718,18 +772,18 @@ subroutine calc_coupled_pU
   !
   need_pin = .not. has_pressure_bnd
   if ( compressible ) need_pin = need_pin .and. .not. has_outlet .and. .not. ltransient
-  if ( need_pin ) then
-    do k = ia(pRefCell), ia(pRefCell+1)-1
+  if ( need_pin .and. pRefLoc > 0 ) then
+    do k = ia(pRefLoc), ia(pRefLoc+1)-1
       bval(4,:,k) = 0.0_dp
     enddo
-    bval(4,4,diag(pRefCell)) = 1.0_dp
-    rhsb(4,pRefCell) = pref_value
+    bval(4,4,diag(pRefLoc)) = 1.0_dp
+    rhsb(4,pRefLoc) = pref_value
   endif
 
   ! Optional scaling of the continuity rows
   if ( cpl_contScale /= 1.0_dp ) then
     do inp=1,numCells
-      if ( need_pin .and. inp == pRefCell ) cycle
+      if ( need_pin .and. inp == pRefLoc ) cycle
       do k = ia(inp), ia(inp+1)-1
         bval(4,:,k) = bval(4,:,k)*cpl_contScale
       enddo
@@ -753,7 +807,7 @@ subroutine calc_coupled_pU
     enddo
     rsum = rsum + abs(r4)
   enddo
-  resor(1) = rsum(1)
+  rsum = par_sum( rsum ); resor(1) = rsum(1)
   resor(2) = rsum(2)
   resor(3) = rsum(3)
   resor(4) = rsum(4)/max(cpl_contScale,small)
@@ -780,9 +834,9 @@ subroutine calc_coupled_pU
     yrhs = 0.0_dp
     yrhs(1,1:numCells) = vol(1:numCells)
     call amg_fgmres( amg, ysol, yrhs, cpl_tolRel, cpl_tolAbs, cpl_maxit, cpl_restart, res0y, resfy, itsy )
-    vtot = sum( vol(1:numCells) )
-    ubar = sum( solb(1,1:numCells)*vol(1:numCells) )/vtot
-    ybar = sum( ysol(1,1:numCells)*vol(1:numCells) )/vtot
+    vtot = par_sum( sum( vol(1:numCells) ) )
+    ubar = par_sum( sum( solb(1,1:numCells)*vol(1:numCells) ) )/vtot
+    ybar = par_sum( sum( ysol(1,1:numCells)*vol(1:numCells) ) )/vtot
     dG = ( magUbar - ubar )/ybar
     solb = solb + dG*ysol
     gradPcmf = gradPcmf + dG
@@ -805,7 +859,7 @@ subroutine calc_coupled_pU
     p(inp) = p(inp) + cpl_urfP*( solb(4,inp) - p(inp) )
   enddo
 
-  call updateVelocityAtBoundary
+  call updateVelocityAtBoundary; call halo_exchange( fine_halo, p )
 
   !
   ! 8. Mass fluxes consistent with the solved continuity equation
@@ -853,7 +907,7 @@ subroutine calc_coupled_pU
 
   do ib=1,numBoundaries
 
-    if ( coupled_patch(ib) ) cycle
+    if ( coupled_patch(ib) .or. bctype(ib) == 'process' ) cycle
 
     if ( compressible .and. bckind(ib) /= BCK_DEFAULT ) then
 
@@ -918,7 +972,7 @@ subroutine calc_coupled_pU
   call gradp_and_sources( p )
 
   ! All speeds: density from the new pressure (temperature is lagged until the energy equation is solved)
-  if ( compressible ) call update_density
+  if ( compressible ) then; call update_density; call halo_exchange( fine_halo, den ); endif
 
 end subroutine
 
@@ -931,6 +985,11 @@ subroutine initial_mass_fluxes
   integer :: i, ib, ijp, ijn, ijb, iface
   real(dp) :: lam, ui, vi, wi
 
+  call halo_exchange( fine_halo, u )
+  call halo_exchange( fine_halo, v )
+  call halo_exchange( fine_halo, w )
+  call halo_exchange( fine_halo, den )
+
   do i=1,ncf
     ijp = icP(i); ijn = icN(i); lam = clam(i); iface = icF(i)
     ui = u(ijp) + lam*(u(ijn)-u(ijp))
@@ -941,7 +1000,7 @@ subroutine initial_mass_fluxes
   enddo
 
   do ib=1,numBoundaries
-    if ( coupled_patch(ib) ) cycle
+    if ( coupled_patch(ib) .or. bctype(ib) == 'process' ) cycle
     do i=1,nfaces(ib)
       iface = startFace(ib) + i
       ijp = owner(iface)

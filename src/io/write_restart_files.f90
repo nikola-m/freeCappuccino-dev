@@ -85,21 +85,7 @@ subroutine write_restart_files
   ! --------------------------------------------------------------
   !    [ Writing of the statistics restart file]
   ! --------------------------------------------------------------
-  if (ltransient) then
-
-    call get_unit ( file_unit )
-
-    open(unit=file_unit,file='statistics')
-    rewind file_unit
-
-    write(file_unit,*) n_sample
-    write(file_unit,*) u_aver,v_aver,w_aver, &
-                             uu_aver,vv_aver,ww_aver, &
-                             uv_aver,uw_aver,vw_aver,te_aver, &
-                             te_aver
-    close (file_unit)
-
-  endif
+  call write_statistics
 
   write(6,'(a)') ' '
   write(6,'(a)') ' =*=*= Simulation restart files have been written! =*=*='

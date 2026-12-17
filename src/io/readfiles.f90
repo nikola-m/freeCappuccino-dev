@@ -61,25 +61,8 @@ subroutine readfiles
   
   close (file_unit)
 
-  !------------------------------------------------
-  ! [read statistics after first collection: ]
-  !------------------------------------------------
-  ! if (ltransient) then
-
-  !   call get_unit ( file_unit )
-
-  !   open(unit=file_unit,file='statistics')
-
-  !   rewind file_unit
-
-  !   read(file_unit,*) n_sample
-  !   read(file_unit,*) u_aver,v_aver,w_aver, &
-  !                           uu_aver,vv_aver,ww_aver, &
-  !                           uv_aver,uw_aver,vw_aver, &
-  !                           te_aver
-  !   close ( file_unit )
-
-  ! endif
+  ! Time averaged statistics
+  call read_statistics
 
   write ( *, '(a)' ) ' '
   write ( *, '(a)' ) '  Continuing simulaton from saved state - fields have been succesfully read! '

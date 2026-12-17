@@ -75,8 +75,11 @@ module moving_mesh
   use types
   use parameters
   use geometry
-  use ami, only: nAMI, nAMIfaces, ami_slide, ami_zone, ami_update, ami_changed, ami_remap_faces, ami_closure, amiface
+  use ami, only: nAMI, nAMIfaces, ami_slide, ami_zone, ami_update, ami_changed, ami_remap_faces, ami_closure, amiface, &
+                  ami_map, ami_nFacesPrev
   use variables, only: flmass, flmasso, flmassoo, flmassooo, den, u, v, w
+  use mpi_module, only: parallel, myid, par_sum, par_min, par_max, par_any, abort_run, allgather_real, halo_exchange, &
+                        fine_halo, process_face_geometry, isproc
 
   implicit none
 
@@ -107,7 +110,8 @@ module moving_mesh
   real(dp), dimension(:), allocatable, private :: xini, yini, zini        ! Nodal coordinates of the initial mesh
   real(dp), dimension(:), allocatable, private :: vgeo, r8tmp             ! Cell volume from the nodal coordinates, work array
   integer, dimension(:), allocatable, private :: ictrl                    ! Index in the list of control points of a node, 0 if free
-  integer, dimension(:), allocatable, private :: ctrl                     ! Node numbers of the control points
+  integer, dimension(:), allocatable, private :: ctrl                     ! Node numbers of the control points (local nodes)
+  real(dp), dimension(:), allocatable, private :: cx, cy, cz              ! Initial coordinates of the control points (all processes)
   logical, dimension(:), allocatable, private :: cmoving                  ! Control point belongs to a moving patch
   real(dp), dimension(:), allocatable, private :: cdx, cdy, cdz           ! Prescribed displacements of the control points
   real(dp), dimension(:), allocatable, private :: alx, aly, alz           ! RBF weights
@@ -155,7 +159,7 @@ subroutine mm_unsupported( what )
   write(*,'(a,/)')   '     Supported: laminar incompressible flow, bdf = T, SIMPLE or PISO, gauss = T, no periodic patches.'
   write(6,'(/,a)')   ' *** Moving mesh (DynamicMesh = T) cannot be used with: '//trim(what)//'.'
   write(6,'(a,/)')   '     Supported: laminar incompressible flow, bdf = T, SIMPLE or PISO, gauss = T, no periodic patches.'
-  stop
+  call abort_run( 'moving mesh: unsupported combination' )
 
 end subroutine mm_unsupported
 
@@ -171,7 +175,7 @@ subroutine mm_init
 !
   implicit none
 
-  integer :: ib, i, k, iface, ivertex, inode, ip, nmoving_nodes, nshared
+  integer :: ib, i, k, iface, ivertex, inode, ip, nmoving_nodes, nshared, nAMIg
   integer, dimension(:), allocatable :: nodetype  ! 0 free, 1 fixed control, 2 moving control
   logical :: found
   real(dp) :: bbmin(3), bbmax(3), diag, s
@@ -186,7 +190,9 @@ subroutine mm_init
     return
   endif
 
-  sliding = ( nAMI > 0 .and. ami_slide )
+  nAMIg = nAMI
+  if( parallel ) nAMIg = par_max( nAMI )
+  sliding = ( nAMIg > 0 .and. ami_slide )
 
   !
   ! Setup that cannot be combined with the moving mesh
@@ -197,7 +203,7 @@ subroutine mm_init
   if( lturb )                            call mm_unsupported('turbulence models (TurbModel = none is required)')
   if( compressible )                     call mm_unsupported('compressible flow')
   if( nPer > 0 )                         call mm_unsupported('periodic boundaries')
-  if( nAMI > 0 .and. .not. ami_slide )   call mm_unsupported('AMI interfaces that do not slide (set ami_slide = T)')
+  if( nAMIg > 0 .and. .not. ami_slide )  call mm_unsupported('AMI interfaces that do not slide (set ami_slide = T)')
   if( .not. (SIMPLE .or. PISO) )         call mm_unsupported('pressure-velocity coupling other than SIMPLE or PISO')
 
   select case( trim(mm_rbf) )
@@ -207,9 +213,8 @@ subroutine mm_init
     case('inverse_multiquadric'); rbf_kind = 4
     case('thin_plate');           rbf_kind = 5
     case default
-      write(*,'(a)') ' *** Moving mesh: unknown RBF type '//trim(mm_rbf)// &
-                     ' (wendland, gaussian, multiquadric, inverse_multiquadric, thin_plate).'
-      stop
+      call abort_run( ' *** Moving mesh: unknown RBF type '//trim(mm_rbf)// &
+                      ' (wendland, gaussian, multiquadric, inverse_multiquadric, thin_plate).' )
   end select
 
   select case( trim(mm_motion) )
@@ -218,18 +223,14 @@ subroutine mm_init
       if( sliding ) call mm_unsupported('mm_motion = user with a sliding interface (use rotate, translate or oscillate)')
     case('rotate')
       s = sqrt( sum( mm_axis**2 ) )
-      if( s < small ) then
-        write(*,'(a)') ' *** Moving mesh: the axis of rotation mm_axis has zero length.'
-        stop
-      endif
+      if( s < small ) call abort_run( ' *** Moving mesh: the axis of rotation mm_axis has zero length.' )
       axis_n = mm_axis / s
     case default
-      write(*,'(a)') ' *** Moving mesh: unknown motion '//trim(mm_motion)//' (oscillate, translate, rotate, user).'
-      stop
+      call abort_run( ' *** Moving mesh: unknown motion '//trim(mm_motion)//' (oscillate, translate, rotate, user).' )
   end select
 
-  write(*,'(a)') ' '
-  write(*,'(a)') '  Initializing moving mesh...'
+  if( myid == 0 ) write(*,'(a)') ' '
+  if( myid == 0 ) write(*,'(a)') '  Initializing moving mesh...'
 
   if( sliding ) then
     call mm_init_sliding
@@ -247,7 +248,7 @@ subroutine mm_init
 
   xini = x;  yini = y;  zini = z
   xo = x;    yo = y;    zo = z
-  volo = vol
+  volo = vol(1:numCells)
   flux_grid = 0.0_dp
   flmass_grid = 0.0_dp
   ictrl = 0
@@ -267,10 +268,7 @@ subroutine mm_init
     enddo
     patch_moves(ib) = found
     if( found ) then
-      if( bctype(ib) /= 'wall' ) then
-        write(*,'(a)') ' *** Moving mesh: moving patch '//trim(bcname(ib))//' is not of type wall.'
-        stop
-      endif
+      if( bctype(ib) /= 'wall' ) call abort_run( ' *** Moving mesh: moving patch '//trim(bcname(ib))//' is not of type wall.' )
       nmvface = nmvface + nfaces(ib)
     endif
   enddo
@@ -281,22 +279,17 @@ subroutine mm_init
     do ib=1,numBoundaries
       if( trim(bcname(ib)) == trim(mm_patch(ip)) ) found = .true.
     enddo
-    if( .not. found ) then
-      write(*,'(a)') ' *** Moving mesh: patch '//trim(mm_patch(ip))//' (mm_patch) does not exist in the mesh.'
-      stop
-    endif
+    if( parallel ) found = par_any( found )
+    if( .not. found ) call abort_run( ' *** Moving mesh: patch '//trim(mm_patch(ip))//' (mm_patch) does not exist in the mesh.' )
   enddo
 
-  if( nmvface == 0 ) then
-    write(*,'(a)') ' *** Moving mesh: no moving patch, set mm_patch = ''name'', ...'
-    stop
-  endif
+  if( par_sum( nmvface ) == 0 ) call abort_run( ' *** Moving mesh: no moving patch, set mm_patch = ''name'', ...' )
 
   allocate( mv_face(nmvface), mv_ijb(nmvface), xfo(nmvface), yfo(nmvface), zfo(nmvface) )
 
   ! First fixed control points
   do ib=1,numBoundaries
-    if( bctype(ib) == 'empty' .or. bctype(ib) == 'symmetry' ) cycle
+    if( bctype(ib) == 'empty' .or. bctype(ib) == 'symmetry' .or. bctype(ib) == 'process' ) cycle
     do i=1,nfaces(ib)
       iface = startFace(ib) + i
       do ivertex=1,nnodes(iface)
@@ -331,7 +324,7 @@ subroutine mm_init
     do ip=1,size(mm_patch)
       if( len_trim(mm_patch(ip)) > 0 .and. trim(bcname(ib)) == trim(mm_patch(ip)) ) found = .true.
     enddo
-    if( found .or. bctype(ib) == 'empty' .or. bctype(ib) == 'symmetry' ) cycle
+    if( found .or. bctype(ib) == 'empty' .or. bctype(ib) == 'symmetry' .or. bctype(ib) == 'process' ) cycle
     do i=1,nfaces(ib)
       iface = startFace(ib) + i
       do ivertex=1,nnodes(iface)
@@ -340,20 +333,35 @@ subroutine mm_init
     enddo
   enddo
 
-  nctrl = count( nodetype > 0 )
   nmoving_nodes = count( nodetype == 2 )
 
-  allocate( ctrl(nctrl), cmoving(nctrl), cdx(nctrl), cdy(nctrl), cdz(nctrl), alx(nctrl), aly(nctrl), alz(nctrl) )
+  if( .not. parallel ) then
 
-  k = 0
-  do inode=1,numNodes
-    if( nodetype(inode) > 0 ) then
-      k = k + 1
-      ctrl(k) = inode
-      cmoving(k) = ( nodetype(inode) == 2 )
-      ictrl(inode) = k
-    endif
-  enddo
+    nctrl = count( nodetype > 0 )
+
+    allocate( ctrl(nctrl), cmoving(nctrl), cx(nctrl), cy(nctrl), cz(nctrl) )
+
+    k = 0
+    do inode=1,numNodes
+      if( nodetype(inode) > 0 ) then
+        k = k + 1
+        ctrl(k) = inode
+        cmoving(k) = ( nodetype(inode) == 2 )
+        cx(k) = xini(inode);  cy(k) = yini(inode);  cz(k) = zini(inode)
+        ictrl(inode) = k
+      endif
+    enddo
+
+  else
+
+    ! The control points of all processes (the same list on every process), without the duplicates on the process interfaces.
+    nshared = par_sum( nshared )
+    nmoving_nodes = par_sum( nmoving_nodes )
+    call mm_gather_control( nodetype )
+
+  endif
+
+  allocate( cdx(nctrl), cdy(nctrl), cdz(nctrl), alx(nctrl), aly(nctrl), alz(nctrl) )
 
   deallocate( nodetype )
 
@@ -362,6 +370,12 @@ subroutine mm_init
   !
   bbmin = (/ minval(x), minval(y), minval(z) /)
   bbmax = (/ maxval(x), maxval(y), maxval(z) /)
+  if( parallel ) then
+    do i=1,3
+      bbmin(i) = par_min( bbmin(i) )
+      bbmax(i) = par_max( bbmax(i) )
+    enddo
+  endif
   diag = sqrt( sum( (bbmax-bbmin)**2 ) )
   rbf_R = mm_radius
   if( rbf_R <= 0.0_dp ) rbf_R = diag
@@ -370,11 +384,13 @@ subroutine mm_init
   ! RBF matrix of the control points (initial positions, so it is constant) and its LU factorization.
   !
   mem_mb = 8.0_dp*real(nctrl,dp)**2/1.0e6_dp
+  if( myid == 0 ) then
   write(*,'(a,i0,a,i0,a)')   '  Control points: ', nctrl, ' (', nmoving_nodes, ' on moving patches)'
   write(*,'(a,a,a,es10.3)')  '  RBF: ', trim(mm_rbf), ', support radius / shape parameter: ', merge(rbf_R,mm_epsilon,rbf_kind==1)
   write(*,'(a,f9.1,a)')      '  RBF matrix (dense LU): ', mem_mb, ' MB'
   if( nshared > 0 ) write(*,'(a,i0,a)') '  Note: ', nshared, &
        ' nodes of the moving patches are shared with patches at rest; they move with the moving patch.'
+  endif
 
   allocate( lu(nctrl,nctrl), piv(nctrl) )
   call mm_rbf_matrix
@@ -382,26 +398,34 @@ subroutine mm_init
   if( k /= 0 ) then
     write(*,'(a,i0)') ' *** Moving mesh: the RBF matrix is singular, zero pivot in column ', k
     write(*,'(a)')    '     Coincident control points, or a RBF that needs a polynomial: try mm_rbf = ''wendland''.'
-    stop
+    call abort_run( '' )
   endif
 
   call mm_check_interpolation
+
+  ! Parallel run: the geometry of the process faces is calculated with the same triangulation on both sides, from now on.
+  if( parallel ) then
+    call mm_update_geometry
+    vol(1:numCells) = vgeo
+    volo = vgeo
+    call mm_refresh_halos
+  endif
 
   !
   ! Restarted simulation: the mesh at the time of the restart file (time) and the grid fluxes of the last time step.
   !
   if( lread .and. time > 0.0_dp ) then
-    write(*,'(a,es10.3)') '  Restart: moving the mesh to the time level ', time
+    if( myid == 0 ) write(*,'(a,es10.3)') '  Restart: moving the mesh to the time level ', time
     ! Mesh of the previous time level, and its geometry. The volumes are taken from the nodal coordinates here.
     call mm_move_nodes( time - timestep )
     call mm_update_geometry
-    vol = vgeo
+    vol(1:numCells) = vgeo
     ! Standard time step to time, but the mass fluxes of the restart file are already relative to this mesh.
     call mm_step( time, timestep, .false. )
   endif
 
-  write(*,'(a)') '  Moving mesh is initialized.'
-  write(*,'(a)') ' '
+  if( myid == 0 ) write(*,'(a)') '  Moving mesh is initialized.'
+  if( myid == 0 ) write(*,'(a)') ' '
 
 end subroutine mm_init
 
@@ -439,8 +463,8 @@ subroutine mm_step( tnew, dt, shift_flux )
   real(dp), intent(in) :: tnew, dt
   logical, intent(in) :: shift_flux
 
-  integer :: i, k, iface, ijp, ijn, ijb
-  real(dp) :: fx, fy, fz, are2, qn, vn, dmax, volmin, voltot, gclerr, fixedmax
+  integer :: i, k, ib, iface, ijp, ijn, ijb
+  real(dp) :: fx, fy, fz, are2, qn, vn, dmax, volmin, voltot, gclerr, fixedmax, volmax
   real(dp) :: denf
 
   if( sliding ) then
@@ -453,6 +477,9 @@ subroutine mm_step( tnew, dt, shift_flux )
     do i=1,numInnerFaces
       flmass(i) = flmass(i) + flmass_grid(i)
     enddo
+    do iface=numInnerFaces+1,numFaces
+      if( isproc(iface-numInnerFaces) ) flmass(iface) = flmass(iface) + flmass_grid(iface)
+    enddo
   endif
 
   !
@@ -461,7 +488,7 @@ subroutine mm_step( tnew, dt, shift_flux )
   xo = x
   yo = y
   zo = z
-  volo = vol
+  volo = vol(1:numCells)
 
   do k=1,nmvface
     xfo(k) = xf(mv_face(k))
@@ -479,7 +506,7 @@ subroutine mm_step( tnew, dt, shift_flux )
   !
   call mm_swept_volumes
 
-  vol = volo
+  vol(1:numCells) = volo
   do iface=1,numInnerFaces
     ijp = owner(iface)
     ijn = neighbour(iface)
@@ -491,13 +518,14 @@ subroutine mm_step( tnew, dt, shift_flux )
     vol(ijp) = vol(ijp) + flux_grid(iface)
   enddo
 
-  volmin = minval( vol )
+  volmin = minval( vol(1:numCells) )
+  if( parallel ) volmin = par_min( volmin )
   if( volmin <= 0.0_dp ) then
     write(*,'(a,es10.3,a)') ' *** Moving mesh: negative cell volume (', volmin, ')!'
     write(*,'(a)')          '     Reduce the motion per time step or the amplitude, or increase the RBF support radius.'
     write(6,'(a,es10.3,a)') ' *** Moving mesh: negative cell volume (', volmin, ')!'
     write(6,'(a)')          '     Reduce the motion per time step or the amplitude, or increase the RBF support radius.'
-    stop
+    call abort_run( '' )
   endif
 
   !
@@ -512,11 +540,28 @@ subroutine mm_step( tnew, dt, shift_flux )
   do iface=numInnerFaces+1,numFaces
     flmass_grid(iface) = den(owner(iface))/dt * flux_grid(iface)
   enddo
+  if( parallel ) then
+    ! Process faces: the neighbour is a halo cell (the neighbouring process computes the opposite flux).
+    call halo_exchange( fine_halo, den )
+    do ib=1,numBoundaries
+      if( bctype(ib) /= 'process' ) cycle
+      do i=1,nfaces(ib)
+        iface = startFace(ib) + i
+        ijp = owner(iface)
+        ijn = iBndValueStart(ib) + i
+        denf = den(ijp) + facint(iface)*( den(ijn) - den(ijp) )
+        flmass_grid(iface) = denf/dt * flux_grid(iface)
+      enddo
+    enddo
+  endif
 
   !
   ! 5. Geometry for the finite volume discretization from the new nodal coordinates.
   !
   call mm_update_geometry
+
+  ! Parallel run: centres and volumes of the halo cells, interpolation factor and Df of the process faces.
+  if( parallel ) call mm_refresh_halos
 
   !
   ! Velocity of the fluid at the moving walls = velocity of the face. Its normal component is the swept volume over dt,
@@ -543,30 +588,42 @@ subroutine mm_step( tnew, dt, shift_flux )
     do i=1,numInnerFaces
       flmass(i) = flmass(i) - flmass_grid(i)
     enddo
+    do iface=numInnerFaces+1,numFaces
+      if( isproc(iface-numInnerFaces) ) flmass(iface) = flmass(iface) - flmass_grid(iface)
+    enddo
   endif
 
   !
   ! Report: size of the motion, volumes, space conservation error.
   !
   dmax = maxval( sqrt( (x-xo)**2 + (y-yo)**2 + (z-zo)**2 ) )
-  voltot = sum( vol )
-  gclerr = maxval( abs( vgeo - vol )/vol )
+  voltot = sum( vol(1:numCells) )
+  gclerr = maxval( abs( vgeo - vol(1:numCells) )/vol(1:numCells) )
+  if( parallel ) then
+    dmax = par_max( dmax )
+    voltot = par_sum( voltot )
+    gclerr = par_max( gclerr )
+  endif
 
   ! Boundary faces other than moving walls, symmetry and empty planes should be at rest.
   fixedmax = 0.0_dp
   if( .not. warned_fixed ) then
     do i=1,numBoundaries
-      if( patch_moves(i) .or. bctype(i) == 'empty' .or. bctype(i) == 'symmetry' ) cycle
+      if( patch_moves(i) .or. bctype(i) == 'empty' .or. bctype(i) == 'symmetry' .or. bctype(i) == 'process' ) cycle
       do k=1,nfaces(i)
         fixedmax = max( fixedmax, abs( flux_grid( startFace(i) + k ) ) )
       enddo
     enddo
+    if( parallel ) fixedmax = par_max( fixedmax )
   endif
-  if( fixedmax > 1.0e-10_dp*maxval(vol) .and. .not. warned_fixed ) then
-    write(6,'(a,es10.3)') '  Warning: boundary faces that are not on moving patches sweep volume (max): ', fixedmax
+  volmax = maxval( vol(1:numCells) )
+  if( parallel ) volmax = par_max( volmax )
+  if( fixedmax > 1.0e-10_dp*volmax .and. .not. warned_fixed ) then
+    if( myid == 0 ) write(6,'(a,es10.3)') '  Warning: boundary faces that are not on moving patches sweep volume (max): ', fixedmax
     warned_fixed = .true.
   endif
 
+  if( myid == 0 ) &
   write(6,'(a,es10.3,2(a,es10.3),a,es10.3)') '  Moving mesh: max displacement step = ', dmax, '  min vol = ', volmin, &
        '  total vol = ', voltot, '  GCL error = ', gclerr
 
@@ -583,13 +640,13 @@ subroutine mm_init_sliding
 !
   implicit none
 
-  integer :: ib, ip, i, f, nbad, nzn, nInnerBase
+  integer :: ib, ip, i, f, nbad, nzn, nInnerBase, ncz, nmf
   logical :: found, zin, zfirst, fixedw
 
   if( lread .and. time > 0.0_dp ) then
     write(*,'(a)') ' *** Sliding interface: restart of the simulation is not supported (start at time 0).'
     write(6,'(a)') ' *** Sliding interface: restart of the simulation is not supported (start at time 0).'
-    stop
+    call abort_run( '' )
   endif
 
   allocate( xo(numNodes), yo(numNodes), zo(numNodes) )
@@ -599,7 +656,7 @@ subroutine mm_init_sliding
 
   xini = x;  yini = y;  zini = z
   xo = x;    yo = y;    zo = z
-  volo = vol
+  volo = vol(1:numCells)
   flux_grid = 0.0_dp
   flmass_grid = 0.0_dp
 
@@ -630,7 +687,7 @@ subroutine mm_init_sliding
     write(*,'(a,i0,a)') ' *** Sliding interface: ', nbad, ' nodes are shared by the moving region and the region at rest.'
     write(6,'(a,i0,a)') ' *** Sliding interface: ', nbad, ' nodes are shared by the moving region and the region at rest.'
     write(*,'(a)')      '     The two sides of the interface need separate nodes.'
-    stop
+    call abort_run( '' )
   endif
 
   nzn = count( nzone )
@@ -649,12 +706,14 @@ subroutine mm_init_sliding
 
     zfirst = ami_zone( owner( startFace(ib) + 1 ) )
 
+    if( bctype(ib) == 'process' ) cycle  ! (a process patch has faces on both sides of the region)
+
     do i=1,nfaces(ib)
       zin = ami_zone( owner( startFace(ib) + i ) )
       if( zin .neqv. zfirst ) then
         write(*,'(a)') ' *** Sliding interface: the patch '//trim(bcname(ib))//' has faces in the moving region and outside of it.'
         write(6,'(a)') ' *** Sliding interface: the patch '//trim(bcname(ib))//' has faces in the moving region and outside of it.'
-        stop
+        call abort_run( '' )
       endif
     enddo
 
@@ -682,21 +741,27 @@ subroutine mm_init_sliding
     do ib=1,numBoundaries
       if( trim(bcname(ib)) == trim(mm_fixed_patch(ip)) .and. patch_zone(ib) .and. bctype(ib) == 'wall' ) found = .true.
     enddo
+    if( parallel ) found = par_any( found )
     if( .not. found ) then
       write(*,'(a)') ' *** Sliding interface: mm_fixed_patch '//trim(mm_fixed_patch(ip))// &
                      ' is not a wall patch in the moving region.'
       write(6,'(a)') ' *** Sliding interface: mm_fixed_patch '//trim(mm_fixed_patch(ip))// &
                      ' is not a wall patch in the moving region.'
-      stop
+      call abort_run( '' )
     endif
   enddo
 
   allocate( xfo(max(nmvface,1)), yfo(max(nmvface,1)), zfo(max(nmvface,1)) )
 
-  write(*,'(a,i0,a,i0,a,i0,a)') '  Sliding mesh: moving region has ', count(ami_zone), ' cells and ', nzn, ' nodes, ', nmvface, &
-                                ' wall faces move with it.'
-  write(*,'(a)') '  Moving mesh is initialized.'
-  write(*,'(a)') ' '
+  nzn = par_sum( nzn )   ! (the nodes on the process interfaces are counted by both processes)
+  ncz = par_sum( count(ami_zone) )
+  nmf = par_sum( nmvface )
+  if( myid == 0 ) then
+    write(*,'(a,i0,a,i0,a,i0,a)') '  Sliding mesh: moving region has ', ncz, ' cells and about ', nzn, &
+                                  ' nodes, ', nmf, ' wall faces move with it.'
+    write(*,'(a)') '  Moving mesh is initialized.'
+    write(*,'(a)') ' '
+  endif
 
 end subroutine mm_init_sliding
 
@@ -798,19 +863,24 @@ subroutine mm_step_sliding( tnew, dt, shift_flux )
   logical, intent(in) :: shift_flux
 
   integer :: i, k, ib, iface, ijp, ijn, ijb, inode, nInnerBase
-  real(dp) :: fx, fy, fz, are2, qn, vn, dmax, denf, uf, vf, wf, dx, dy, dz, fmax
+  real(dp) :: fx, fy, fz, are2, qn, vn, dmax, denf, uf, vf, wf, dx, dy, dz, fmax, clos, dxm
+  integer :: nsm
+  logical :: chg
 
   ! 1.
   if( shift_flux ) then
     do i=1,numInnerFaces
       flmass(i) = flmass(i) + flmass_grid(i)
     enddo
+    do iface=numInnerFaces+1,numFaces
+      if( isproc(iface-numInnerFaces) ) flmass(iface) = flmass(iface) + flmass_grid(iface)
+    enddo
   endif
 
   xo = x
   yo = y
   zo = z
-  volo = vol
+  volo = vol(1:numCells)
 
   k = 0
   do ib=1,numBoundaries
@@ -848,6 +918,16 @@ subroutine mm_step_sliding( tnew, dt, shift_flux )
   enddo
 
   do ib=1,numBoundaries
+    if( bctype(ib) == 'process' ) then
+      ! A process face of a cell of the moving region (the cell on the other side is in the region as well)
+      do i=1,nfaces(ib)
+        iface = startFace(ib) + i
+        if( .not. ami_zone( owner(iface) ) ) cycle
+        call mm_rigid_point( xf(iface), yf(iface), zf(iface) )
+        call mm_rigid_vector( arx(iface), ary(iface), arz(iface) )
+      enddo
+      cycle
+    endif
     if( .not. patch_zone(ib) ) cycle
     do i=1,nfaces(ib)
       iface = startFace(ib) + i
@@ -855,6 +935,9 @@ subroutine mm_step_sliding( tnew, dt, shift_flux )
       call mm_rigid_vector( arx(iface), ary(iface), arz(iface) )
     enddo
   enddo
+
+  ! Parallel run: centres of the halo cells and the geometry of the process faces
+  if( parallel ) call mm_refresh_halos
 
   ! 3. Swept volumes (the faces of the supermesh have no nodes: zero), grid fluxes. Volumes of the cells are the same.
   call mm_swept_volumes
@@ -868,6 +951,19 @@ subroutine mm_step_sliding( tnew, dt, shift_flux )
   do iface=numInnerFaces+1,numFaces
     flmass_grid(iface) = den(owner(iface))/dt * flux_grid(iface)
   enddo
+  if( parallel ) then
+    call halo_exchange( fine_halo, den )
+    do ib=1,numBoundaries
+      if( bctype(ib) /= 'process' ) cycle
+      do i=1,nfaces(ib)
+        iface = startFace(ib) + i
+        ijp = owner(iface)
+        ijn = iBndValueStart(ib) + i
+        denf = den(ijp) + facint(iface)*( den(ijn) - den(ijp) )
+        flmass_grid(iface) = denf/dt * flux_grid(iface)
+      enddo
+    enddo
+  endif
 
   ! 4.
   k = 0
@@ -893,16 +989,20 @@ subroutine mm_step_sliding( tnew, dt, shift_flux )
   ! the report shows the largest swept volume of a boundary face that is not a moving wall.
   fmax = 0.0_dp
   do ib=1,numBoundaries
-    if( patch_moves(ib) ) cycle
+    if( patch_moves(ib) .or. bctype(ib) == 'process' ) cycle
     do i=1,nfaces(ib)
       fmax = max( fmax, abs( flux_grid( startFace(ib) + i ) ) )
     enddo
   enddo
 
   dmax = maxval( sqrt( (x-xo)**2 + (y-yo)**2 + (z-zo)**2 ) )
+  if( parallel ) then
+    fmax = par_max( fmax )
+    dmax = par_max( dmax )
+  endif
 
-  ! 5. Supermesh of the interface for the new positions of the nodes.
-  call ami_update( .false. )
+  ! 5. Supermesh of the interface for the new positions of the nodes (parallel run: the interface is in one subdomain).
+  if( nAMI > 0 ) call ami_update( .false. )
 
   if( ami_changed ) then
     call ami_remap_faces( flux_grid )
@@ -911,6 +1011,7 @@ subroutine mm_step_sliding( tnew, dt, shift_flux )
     if( allocated(flmasso) )   call ami_remap_faces( flmasso )
     if( allocated(flmassoo) )  call ami_remap_faces( flmassoo )
     if( allocated(flmassooo) ) call ami_remap_faces( flmassooo )
+    if( parallel ) call mm_remap_faceGlobal
   endif
 
   ! Absolute mass flux through the supermesh faces from the velocity of the previous time level. Its grid flux is zero.
@@ -930,11 +1031,29 @@ subroutine mm_step_sliding( tnew, dt, shift_flux )
     do i=1,numInnerFaces
       flmass(i) = flmass(i) - flmass_grid(i)
     enddo
+    do iface=numInnerFaces+1,numFaces
+      if( isproc(iface-numInnerFaces) ) flmass(iface) = flmass(iface) - flmass_grid(iface)
+    enddo
   endif
 
+  if( parallel ) then
+    nsm = par_sum( nAMIfaces )
+    clos = par_max( ami_closure )
+    dxm = 0.0_dp
+    if( nAMI > 0 ) dxm = amiface(1)%dXmax
+    dxm = par_max( dxm )
+    chg = par_any( ami_changed )
+  else
+    nsm = nAMIfaces
+    clos = ami_closure
+    dxm = amiface(1)%dXmax
+    chg = ami_changed
+  endif
+
+  if( myid == 0 ) &
   write(6,'(a,es10.3,a,i0,a,l1,a,es9.2,a,es9.2,a,es9.2)') '  Sliding mesh: max node displacement = ', dmax, &
-       ',  supermesh faces ', nAMIfaces, ',  pairs changed ', ami_changed, ',  cell closure ', ami_closure, &
-       ',  max correction ', amiface(1)%dXmax, ',  swept volume of fixed boundary faces ', fmax
+       ',  supermesh faces ', nsm, ',  pairs changed ', chg, ',  cell closure ', clos, &
+       ',  max correction ', dxm, ',  swept volume of fixed boundary faces ', fmax
 
 end subroutine mm_step_sliding
 
@@ -1087,8 +1206,7 @@ subroutine mm_rbf_matrix
 
   do j=1,nctrl
     do i=1,nctrl
-      r = sqrt( ( xini(ctrl(i)) - xini(ctrl(j)) )**2 + ( yini(ctrl(i)) - yini(ctrl(j)) )**2 + &
-                ( zini(ctrl(i)) - zini(ctrl(j)) )**2 )
+      r = sqrt( ( cx(i) - cx(j) )**2 + ( cy(i) - cy(j) )**2 + ( cz(i) - cz(j) )**2 )
       lu(i,j) = rbf_phi( r )
     enddo
   enddo
@@ -1124,8 +1242,7 @@ subroutine mm_check_interpolation
   do i=1,nctrl
     s = 0.0_dp
     do j=1,nctrl
-      r = sqrt( ( xini(ctrl(i)) - xini(ctrl(j)) )**2 + ( yini(ctrl(i)) - yini(ctrl(j)) )**2 + &
-                ( zini(ctrl(i)) - zini(ctrl(j)) )**2 )
+      r = sqrt( ( cx(i) - cx(j) )**2 + ( cy(i) - cy(j) )**2 + ( cz(i) - cz(j) )**2 )
       s = s + alx(j)*rbf_phi( r )
     enddo
     if( cmoving(i) ) then
@@ -1135,9 +1252,11 @@ subroutine mm_check_interpolation
     endif
   enddo
 
-  write(*,'(a,es10.3)') '  RBF interpolation error at the control points (test displacement 1): ', err
-  if( err > 1.0e-6_dp ) then
-    write(*,'(a)') '  Warning: the RBF matrix is ill-conditioned. Reduce mm_radius or use fewer control points.'
+  if( myid == 0 ) then
+    write(*,'(a,es10.3)') '  RBF interpolation error at the control points (test displacement 1): ', err
+    if( err > 1.0e-6_dp ) then
+      write(*,'(a)') '  Warning: the RBF matrix is ill-conditioned. Reduce mm_radius or use fewer control points.'
+    endif
   endif
 
 end subroutine mm_check_interpolation
@@ -1161,9 +1280,8 @@ subroutine mm_move_nodes( t )
 
   ! Prescribed displacement of the control points
   do i=1,nctrl
-    inode = ctrl(i)
     if( cmoving(i) ) then
-      call mm_displacement( t, xini(inode), yini(inode), zini(inode), cdx(i), cdy(i), cdz(i) )
+      call mm_displacement( t, cx(i), cy(i), cz(i), cdx(i), cdy(i), cdz(i) )
     else
       cdx(i) = 0.0_dp
       cdy(i) = 0.0_dp
@@ -1197,7 +1315,7 @@ subroutine mm_move_nodes( t )
       sz = 0.0_dp
 
       do j=1,nctrl
-        r = sqrt( ( xini(inode) - xini(ctrl(j)) )**2 + ( yini(inode) - yini(ctrl(j)) )**2 + ( zini(inode) - zini(ctrl(j)) )**2 )
+        r = sqrt( ( xini(inode) - cx(j) )**2 + ( yini(inode) - cy(j) )**2 + ( zini(inode) - cz(j) )**2 )
         phi = rbf_phi( r )
         sx = sx + alx(j)*phi
         sy = sy + aly(j)*phi
@@ -1235,19 +1353,23 @@ subroutine mm_swept_volumes
 !
   implicit none
 
-  integer :: iface, i, n1, n2, n3
+  integer :: iface, i, n1, n2, n3, nn
   real(dp) :: s0x, s0y, s0z, smx, smy, smz, s1x, s1y, s1z, dcx, dcy, dcz, dv
   real(dp) :: ax, ay, az, bx, by, bz, cx, cy, cz
+  integer, dimension(size(node,1)) :: nd
 
   do iface=1,numFaces
 
     flux_grid(iface) = 0.0_dp
-    n1 = node(1,iface)
+    nn = nnodes(iface)
+    call mm_face_nodes( iface, nd )
 
-    do i=1,nnodes(iface)-2
+    n1 = nd(1)
 
-      n2 = node(i+1,iface)
-      n3 = node(i+2,iface)
+    do i=1,nn-2
+
+      n2 = nd(i+1)
+      n3 = nd(i+2)
 
       ! Old triangle
       call tri_area_vector( xo(n1),yo(n1),zo(n1), xo(n2),yo(n2),zo(n2), xo(n3),yo(n3),zo(n3), s0x,s0y,s0z )
@@ -1274,7 +1396,246 @@ subroutine mm_swept_volumes
 
   enddo
 
+
 end subroutine mm_swept_volumes
+
+
+!***********************************************************************
+!
+subroutine mm_face_nodes( iface, nd )
+!
+!***********************************************************************
+!
+!  Vertices of the face in the order used to split it in triangles (the fan from the first vertex). The same as in the
+!  geometry module, except for the faces of the process patches: both processes must split such a face into the same
+!  triangles, so that the geometry and the swept volumes of the two sides are exactly consistent. The fan starts at the vertex
+!  with the lowest initial coordinates (lexicographic). The set of triangles of a fan does not depend on the direction of
+!  traversal of the vertices.
+!
+  implicit none
+
+  integer, intent(in) :: iface
+  integer, dimension(:), intent(out) :: nd
+
+  integer :: i, k0, nn
+
+  nn = nnodes(iface)
+  nd(1:nn) = node(1:nn,iface)
+
+  if( iface <= numInnerFaces ) return
+  if( .not. isproc(iface-numInnerFaces) ) return
+
+  k0 = 1
+  do i=2,nn
+    if( lowest( node(i,iface), node(k0,iface) ) ) k0 = i
+  enddo
+  do i=1,nn
+    nd(i) = node( mod(k0-1+i-1,nn)+1, iface )
+  enddo
+
+contains
+
+  logical function lowest( a, b )
+    integer, intent(in) :: a, b
+    if( xini(a) /= xini(b) ) then
+      lowest = xini(a) < xini(b)
+    elseif( yini(a) /= yini(b) ) then
+      lowest = yini(a) < yini(b)
+    else
+      lowest = zini(a) < zini(b)
+    endif
+  end function lowest
+
+end subroutine mm_face_nodes
+
+
+!***********************************************************************
+!
+subroutine mm_remap_faceGlobal
+!
+!***********************************************************************
+!
+!  Parallel run: the faces of the interface subdomain are renumbered (ami_map): the global face numbers follow, the new faces of
+!  the supermesh get numbers beyond the global ones.
+!
+  use mpi_module, only: faceGlobal, numFacesGlobal
+  implicit none
+
+  integer, dimension(:), allocatable :: t
+  integer :: f, k
+
+  allocate( t(numFaces) )
+  t = 0
+  do f=1,min( size(faceGlobal), ami_nFacesPrev )
+    if( ami_map(f) > 0 ) t( ami_map(f) ) = faceGlobal(f)
+  enddo
+  k = max( numFacesGlobal, maxval(t) )
+  do f=1,numFaces
+    if( t(f) == 0 ) then
+      k = k + 1
+      t(f) = k
+    endif
+  enddo
+  call move_alloc( t, faceGlobal )
+
+end subroutine mm_remap_faceGlobal
+
+
+!***********************************************************************
+!
+subroutine mm_refresh_halos
+!
+!***********************************************************************
+!
+!  Parallel run: after the geometry changed, centres and volumes of the halo cells are exchanged, and the interpolation factor
+!  and Df of the process faces are recalculated from them.
+!
+  implicit none
+
+  integer :: nb
+
+  call halo_exchange( fine_halo, xc )
+  call halo_exchange( fine_halo, yc )
+  call halo_exchange( fine_halo, zc )
+  call halo_exchange( fine_halo, vol )
+
+  nb = size(xcb)
+  xcb( : ) = xc(numCells+1:numCells+nb)
+  ycb( : ) = yc(numCells+1:numCells+nb)
+  zcb( : ) = zc(numCells+1:numCells+nb)
+
+  call process_face_geometry
+
+end subroutine mm_refresh_halos
+
+
+!***********************************************************************
+!
+subroutine mm_gather_control( nodetype )
+!
+!***********************************************************************
+!
+!  Parallel run: the control points (nodes of the physical boundary patches, type 1 fixed, 2 moving) of all processes are
+!  collected and sorted by their coordinates (lexicographic), duplicates (nodes on the process interfaces) are merged (moving
+!  has priority). Every process has the same list cx,cy,cz,cmoving. The control point of every local node on the list (also a
+!  node that is on the boundary only on another process) is found by the bisection: ictrl.
+!
+  implicit none
+
+  integer, dimension(numNodes), intent(in) :: nodetype
+
+  integer :: i, k, nl, ng, nu, lo, hi, mid, inode
+  real(dp), dimension(:), allocatable :: sendbuf, recvbuf
+  integer, dimension(:), allocatable :: idx, utype
+  integer :: itmp
+
+  nl = count( nodetype > 0 )
+  allocate( sendbuf(max(4*nl,1)) )
+  k = 0
+  do inode=1,numNodes
+    if( nodetype(inode) > 0 ) then
+      sendbuf(4*k+1) = xini(inode);  sendbuf(4*k+2) = yini(inode);  sendbuf(4*k+3) = zini(inode)
+      sendbuf(4*k+4) = real( nodetype(inode), dp )
+      k = k + 1
+    endif
+  enddo
+  call allgather_real( 4*nl, sendbuf, ng, recvbuf )
+  ng = ng/4
+
+  ! Index sort by coordinates (heap sort)
+  allocate( idx(ng) )
+  do i=1,ng
+    idx(i) = i
+  enddo
+  do i=ng/2,1,-1
+    call sift( i, ng )
+  enddo
+  do i=ng,2,-1
+    itmp = idx(1); idx(1) = idx(i); idx(i) = itmp
+    call sift( 1, i-1 )
+  enddo
+
+  ! Merge duplicates
+  allocate( utype(ng) )
+  allocate( cx(ng), cy(ng), cz(ng) )
+  nu = 0
+  do i=1,ng
+    k = idx(i)
+    if( nu > 0 ) then
+      if( recvbuf(4*(k-1)+1) == cx(nu) .and. recvbuf(4*(k-1)+2) == cy(nu) .and. recvbuf(4*(k-1)+3) == cz(nu) ) then
+        utype(nu) = max( utype(nu), nint(recvbuf(4*(k-1)+4)) )
+        cycle
+      endif
+    endif
+    nu = nu + 1
+    cx(nu) = recvbuf(4*(k-1)+1);  cy(nu) = recvbuf(4*(k-1)+2);  cz(nu) = recvbuf(4*(k-1)+3)
+    utype(nu) = nint( recvbuf(4*(k-1)+4) )
+  enddo
+  nctrl = nu
+
+  allocate( cmoving(nctrl) )
+  cmoving = ( utype(1:nctrl) == 2 )
+
+  ! Control point index of the local nodes
+  do inode=1,numNodes
+    lo = 1
+    hi = nctrl
+    ictrl(inode) = 0
+    do while( lo <= hi )
+      mid = (lo+hi)/2
+      if( cx(mid) == xini(inode) .and. cy(mid) == yini(inode) .and. cz(mid) == zini(inode) ) then
+        ictrl(inode) = mid
+        exit
+      elseif( before( cx(mid), cy(mid), cz(mid), xini(inode), yini(inode), zini(inode) ) ) then
+        lo = mid + 1
+      else
+        hi = mid - 1
+      endif
+    enddo
+  enddo
+
+  deallocate( sendbuf, recvbuf, idx, utype )
+
+contains
+
+  logical function before( ax, ay, az, bx, by, bz )
+    real(dp), intent(in) :: ax, ay, az, bx, by, bz
+    if( ax /= bx ) then
+      before = ax < bx
+    elseif( ay /= by ) then
+      before = ay < by
+    else
+      before = az < bz
+    endif
+  end function before
+
+  logical function less( a, b )
+    ! Control point a (index in recvbuf) precedes b
+    integer, intent(in) :: a, b
+    less = before( recvbuf(4*(a-1)+1), recvbuf(4*(a-1)+2), recvbuf(4*(a-1)+3), &
+                   recvbuf(4*(b-1)+1), recvbuf(4*(b-1)+2), recvbuf(4*(b-1)+3) )
+  end function less
+
+  subroutine sift( istart, iend )
+    integer, intent(in) :: istart, iend
+    integer :: root, child, t
+    root = istart
+    do
+      child = 2*root
+      if( child > iend ) exit
+      if( child < iend ) then
+        if( less( idx(child), idx(child+1) ) ) child = child + 1
+      endif
+      if( less( idx(root), idx(child) ) ) then
+        t = idx(root); idx(root) = idx(child); idx(child) = t
+        root = child
+      else
+        exit
+      endif
+    enddo
+  end subroutine sift
+
+end subroutine mm_gather_control
 
 
 !***********************************************************************
@@ -1321,6 +1682,7 @@ subroutine mm_update_geometry
   real(dp), parameter :: third = 1.0_dp/3.0_dp
   real(dp) :: px, py, pz, qx, qy, qz, nx, ny, nz, cx, cy, cz, are, areasum, riSi
   real(dp) :: xpn, ypn, zpn, dpn, djp, djn, nxf, nyf, nzf, xjp, yjp, zjp
+  integer, dimension(size(node,1)) :: nd
 
   arx = 0.0_dp;  ary = 0.0_dp;  arz = 0.0_dp
   xf = 0.0_dp;   yf = 0.0_dp;   zf = 0.0_dp
@@ -1332,15 +1694,16 @@ subroutine mm_update_geometry
 
     inp = owner(iface)
     areasum = 0.0_dp
+    call mm_face_nodes( iface, nd )
 
     do i=1,nnodes(iface)-2
 
-      px = x( node(i+1,iface) ) - x( node(1,iface) )
-      py = y( node(i+1,iface) ) - y( node(1,iface) )
-      pz = z( node(i+1,iface) ) - z( node(1,iface) )
-      qx = x( node(i+2,iface) ) - x( node(1,iface) )
-      qy = y( node(i+2,iface) ) - y( node(1,iface) )
-      qz = z( node(i+2,iface) ) - z( node(1,iface) )
+      px = x( nd(i+1) ) - x( nd(1) )
+      py = y( nd(i+1) ) - y( nd(1) )
+      pz = z( nd(i+1) ) - z( nd(1) )
+      qx = x( nd(i+2) ) - x( nd(1) )
+      qy = y( nd(i+2) ) - y( nd(1) )
+      qz = z( nd(i+2) ) - z( nd(1) )
 
       call tri_area_vector( 0.0_dp,0.0_dp,0.0_dp, px,py,pz, qx,qy,qz, nx,ny,nz )
 
@@ -1348,9 +1711,9 @@ subroutine mm_update_geometry
       ary(iface) = ary(iface) + ny
       arz(iface) = arz(iface) + nz
 
-      cx = third*( x( node(i+2,iface) ) + x( node(i+1,iface) ) + x( node(1,iface) ) )
-      cy = third*( y( node(i+2,iface) ) + y( node(i+1,iface) ) + y( node(1,iface) ) )
-      cz = third*( z( node(i+2,iface) ) + z( node(i+1,iface) ) + z( node(1,iface) ) )
+      cx = third*( x( nd(i+2) ) + x( nd(i+1) ) + x( nd(1) ) )
+      cy = third*( y( nd(i+2) ) + y( nd(i+1) ) + y( nd(1) ) )
+      cz = third*( z( nd(i+2) ) + z( nd(i+1) ) + z( nd(1) ) )
 
       are = sqrt( nx**2 + ny**2 + nz**2 )
 

@@ -36,6 +36,7 @@ module turb_transport
   use linear_solvers
   use TurbModelData, only: TurbModel
   use scalar_fluxes, only: facefluxsc
+  use mpi_module, only: halo_exchange, fine_halo, par_min, par_max
 
   implicit none
 
@@ -55,7 +56,7 @@ subroutine transport_scalar( fi, dfidxi, fio, fioo, ifi, fname, suv, spv, dif, &
   implicit none
 
   real(dp), dimension(numTotal), intent(inout) :: fi            ! Field, size numCells + numBoundaryFaces
-  real(dp), dimension(3,numCells), intent(inout) :: dfidxi      ! Its gradient. CAUTION: 'grad' also writes boundary
+  real(dp), dimension(3,numTotal), intent(inout) :: dfidxi      ! Its gradient. CAUTION: 'grad' also writes boundary
                                                                   ! values, so the actual array must be (3,numTotal)!
   real(dp), dimension(numTotal), intent(in) :: fio, fioo        ! Old time levels (n, n-1); ignored in steady state
   integer, intent(in) :: ifi                                    ! Index of scalar in TurbModel%Scalar(:)
@@ -77,6 +78,8 @@ subroutine transport_scalar( fi, dfidxi, fio, fioo, ifi, fname, suv, spv, dif, &
   integer :: maxiter
   character(len=12) :: lSolver
   character(len=30) :: cScheme
+  real(dp), dimension(:), allocatable :: fioh
+  real(dp), dimension(:), allocatable :: difh   ! diffusivity with refreshed halo values (parallel run)
 
   conv = .true.;  if (present(lconv)) conv = lconv
   trans = ltransient;  if (present(ltrans)) trans = ltrans .and. ltransient
@@ -90,6 +93,14 @@ subroutine transport_scalar( fi, dfidxi, fio, fioo, ifi, fname, suv, spv, dif, &
   tolAbs  = TurbModel%Scalar(ifi)%tolAbs
   tolRel  = TurbModel%Scalar(ifi)%tolRel
   cScheme = TurbModel%Scalar(ifi)%cScheme
+
+  ! Parallel run: halo cell values of the transported field and of the diffusivity
+  allocate( difh(numTotal) )
+  difh = dif
+  if ( fine_halo%n > 0 ) then
+    call halo_exchange( fine_halo, fi )
+    call halo_exchange( fine_halo, difh )
+  endif
 
   call grad(fi,dfidxi)
 
@@ -138,6 +149,28 @@ subroutine transport_scalar( fi, dfidxi, fio, fioo, ifi, fname, suv, spv, dif, &
 
     su(ijp) = su(ijp) + suadd
     su(ijn) = su(ijn) - suadd
+  enddo
+
+  !
+  ! Process faces (parallel run): the neighbour is a halo cell, only the row of the owner cell is assembled
+  !
+  do ib=1,numBoundaries
+    if ( bctype(ib) /= 'process' ) cycle
+    do i=1,nfaces(ib)
+      iface = startFace(ib) + i
+      ijp = owner(iface)
+      ijn = iBndValueStart(ib) + i
+
+      dcoef = difh(ijp) + (difh(ijn)-difh(ijp))*facint(iface)
+      fm = 0.0_dp;  if (conv) fm = flmass(iface)
+
+      call facefluxsc( iface, ijp, ijn, xf(iface), yf(iface), zf(iface), arx(iface), ary(iface), arz(iface), &
+                       fm, facint(iface), gam, cScheme, fi, dfidxi, dcoef, cap, can, suadd )
+
+      a( kpro(iface-numInnerFaces) ) = can
+      a( diag(ijp) ) = a( diag(ijp) ) - can
+      su(ijp) = su(ijp) + suadd
+    enddo
   enddo
 
   !
@@ -220,6 +253,21 @@ subroutine transport_scalar( fi, dfidxi, fio, fioo, ifi, fname, suv, spv, dif, &
       su(ijn) = su(ijn) - a(k)*fio(ijp)
     enddo
 
+    ! Process faces (parallel run): halo values of the old time level
+    if ( fine_halo%n > 0 ) then
+      allocate( fioh(numTotal) )
+      fioh = fio
+      call halo_exchange( fine_halo, fioh )
+      do ib=1,numBoundaries
+        if ( bctype(ib) /= 'process' ) cycle
+        do i=1,nfaces(ib)
+          iface = startFace(ib) + i
+          su(owner(iface)) = su(owner(iface)) - a( kpro(iface-numInnerFaces) )*fioh( iBndValueStart(ib) + i )
+        enddo
+      enddo
+      deallocate( fioh )
+    endif
+
     do ijp=1,numCells
       apotime = den(ijp)*vol(ijp)/timestep
       off_diagonal_terms = sum( a( ia(ijp) : ia(ijp+1)-1 ) ) - a(diag(ijp))
@@ -272,8 +320,10 @@ subroutine transport_scalar( fi, dfidxi, fio, fioo, ifi, fname, suv, spv, dif, &
 
   call report_range( fi, fname )
 
+  deallocate( difh )
+
   if ( pos ) then
-    fimin = minval(fi(1:numCells))
+    fimin = par_min( minval(fi(1:numCells)) )
     if ( fimin < 0.0_dp ) fi(1:numCells) = max( fi(1:numCells), small )
   endif
 
@@ -312,6 +362,7 @@ subroutine copy_owner_to_boundary( phi )
   integer :: ib, i, ijb, iface
 
   do ib=1,numBoundaries
+    if ( bctype(ib) == 'process' ) cycle   ! halo slots hold the values of the neighbouring subdomain
     do i=1,nfaces(ib)
       iface = startFace(ib) + i
       ijb = iBndValueStart(ib) + i
@@ -356,7 +407,7 @@ subroutine report_range( fi, fname )
   implicit none
   real(dp), dimension(numTotal), intent(in) :: fi
   character(len=*), intent(in) :: fname
-  write(*,'(2x,es11.4,3a,es11.4)') minval(fi(1:numCells)),' <= ',trim(fname),' <= ',maxval(fi(1:numCells))
+  write(*,'(2x,es11.4,3a,es11.4)') par_min( minval(fi(1:numCells)) ),' <= ',trim(fname),' <= ',par_max( maxval(fi(1:numCells)) )
 end subroutine
 
 

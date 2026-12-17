@@ -69,6 +69,7 @@ module phase_change
   use types
   use parameters
   use geometry
+  use mpi_module, only: parallel, myid, abort_run, par_sum, par_min, par_max, halo_exchange, fine_halo, case_dir
 
   implicit none
 
@@ -98,10 +99,10 @@ module phase_change
   integer  :: pc_nsub = 0                            ! Number of Newton iterations done in the last outer iteration.
 
   ! Private data
-  real(dp), dimension(:), allocatable, private :: pc_tau      ! dT/dh in cells [numCells]
-  real(dp), dimension(:), allocatable, private :: pc_c        ! Intercept of the linearization T = c + tau h [numCells]
+  real(dp), dimension(:), allocatable, private :: pc_tau      ! dT/dh in cells [numTotal]
+  real(dp), dimension(:), allocatable, private :: pc_c        ! Intercept of the linearization T = c + tau h [numTotal]
   real(dp), dimension(:), allocatable, private :: pc_hk       ! Enthalpy of the previous Newton iteration [numCells]
-  real(dp), dimension(:), allocatable, private :: pc_flk      ! Liquid fraction used for the conductivity (damped after a few iterations) [numCells]
+  real(dp), dimension(:), allocatable, private :: pc_flk      ! Liquid fraction used for the conductivity (damped after a few iterations) [numTotal]
   real(dp), dimension(:,:), allocatable, private :: pc_dhdxi  ! Gradient of h [3,numTotal]
   real(dp), dimension(:), allocatable, private :: pc_cn, pc_cpn, pc_sc, pc_sd   ! Inner faces: convection coefficients (owner row,
                                                                                 !  neighbour row), explicit convection, explicit
@@ -164,43 +165,43 @@ subroutine pc_init
 !
   if( .not. calcT ) then
     write(6,'(a)') ' *** Phase change: the temperature field is not allocated (calcT = F). Stop.'
-    stop
+    call abort_run('phase change setup failed, see the message above')
   endif
 
   if( .not. ltransient ) then
     write(6,'(a)') ' *** Phase change: only unsteady simulations are supported (ltransient = T). Stop.'
-    stop
+    call abort_run('phase change setup failed, see the message above')
   endif
 
   if( .not. ( bdf .or. bdf2 ) ) then
     write(6,'(a)') ' *** Phase change: time stepping must be bdf or bdf2. Stop.'
-    stop
+    call abort_run('phase change setup failed, see the message above')
   endif
 
   if( lturb ) then
     write(6,'(a)') ' *** Phase change: turbulence models are not supported. Stop.'
-    stop
+    call abort_run('phase change setup failed, see the message above')
   endif
 
   if( pc_Tliq < pc_Tsol ) then
     write(6,'(a)') ' *** Phase change: pc_Tliq must not be lower than pc_Tsol. Stop.'
-    stop
+    call abort_run('phase change setup failed, see the message above')
   endif
 
   if( pc_L < 0.0_dp .or. pc_cp <= 0.0_dp .or. pc_ks <= 0.0_dp .or. pc_kl <= 0.0_dp ) then
     write(6,'(a)') ' *** Phase change: pc_L must be non-negative, pc_cp, pc_ks and pc_kl positive. Stop.'
-    stop
+    call abort_run('phase change setup failed, see the message above')
   endif
 
   if( trim(lSolverT) /= 'bicgstab' ) then
     write(6,'(a)') ' *** Phase change: the matrix of the enthalpy equation is nonsymmetric, set lSolverT = bicgstab. Stop.'
-    stop
+    call abort_run('phase change setup failed, see the message above')
   endif
 
   do ib=1,numBoundaries
     if( bctype(ib) == 'periodic' .or. bctype(ib) == 'wallQFlux' ) then
       write(6,'(3a)') ' *** Phase change: boundary type ', trim(bctype(ib)), ' is not supported. Stop.'
-      stop
+      call abort_run('phase change setup failed, see the message above')
     endif
   enddo
 
@@ -218,12 +219,13 @@ subroutine pc_init
   allocate( pc_flo(numCells) )
   allocate( pc_floo(numCells) )
   allocate( pc_Cd(numCells) )
-  allocate( pc_tau(numCells) )
-  allocate( pc_c(numCells) )
+  allocate( pc_tau(numTotal) )
+  allocate( pc_c(numTotal) )
   allocate( pc_hk(numCells) )
-  allocate( pc_flk(numCells) )
+  allocate( pc_flk(numTotal) )
   allocate( pc_dhdxi(3,numTotal) )
-  allocate( pc_cn(numInnerFaces), pc_cpn(numInnerFaces), pc_sc(numInnerFaces), pc_sd(numInnerFaces) )
+  ! Inner faces and, in a parallel run, process faces (indexed by the face number)
+  allocate( pc_cn(numFaces), pc_cpn(numFaces), pc_sc(numFaces), pc_sd(numFaces) )
   allocate( pc_bce(numBoundaryFaces), pc_bD(numBoundaryFaces), pc_bsd(numBoundaryFaces) )
 
   pc_h = 0.0_dp
@@ -232,6 +234,9 @@ subroutine pc_init
   pc_floo = 0.0_dp
   pc_Cd = 0.0_dp
   pc_dhdxi = 0.0_dp
+  pc_tau = 0.0_dp
+  pc_c = 0.0_dp
+  pc_flk = 0.0_dp
 
 !
 ! > Initial liquid fraction, from restart file or from the initial temperature.
@@ -253,7 +258,11 @@ subroutine pc_init
 
   pc_flo = pc_fl(1:numCells)
   pc_floo = pc_flo
-  pc_flk = pc_flo
+  pc_flk(1:numCells) = pc_flo
+
+  call halo_exchange( fine_halo, pc_h )
+  call halo_exchange( fine_halo, pc_fl )
+  call halo_exchange( fine_halo, pc_flk )
 
   call pc_update_sink
 
@@ -271,10 +280,14 @@ subroutine pc_init
   write(6,'(a,f8.4)')            '    Initial melt fraction (volume) : ', pc_melt_fraction()
   write(6,'(a)') ' '
 
-  if( lread ) then
-    open( newunit=pc_unit, file='phasechange_history.dat', status='unknown', position='append' )
+  ! The history of the whole case is written by the process 0 (to the case directory)
+  pc_unit = -1
+  if( myid /= 0 ) then
+    continue
+  elseif( lread ) then
+    open( newunit=pc_unit, file=trim(case_dir)//'phasechange_history.dat', status='unknown', position='append' )
   else
-    open( newunit=pc_unit, file='phasechange_history.dat', status='replace' )
+    open( newunit=pc_unit, file=trim(case_dir)//'phasechange_history.dat', status='replace' )
     write(pc_unit,'(a)') '# time  itime  meltFraction  Vliquid  Tmin  Tmax  Umax  Qwall  E-E0  Ewall  imbalance  dhmax  nNewton'
   endif
 
@@ -406,6 +419,12 @@ subroutine pc_state_cells
     pc_c(inp) = Tc - tc_*pc_h(inp)
   enddo
 
+  ! Halo values of the process faces
+  call halo_exchange( fine_halo, T )
+  call halo_exchange( fine_halo, pc_fl )
+  call halo_exchange( fine_halo, pc_tau )
+  call halo_exchange( fine_halo, pc_c )
+
 end subroutine
 
 
@@ -473,10 +492,11 @@ subroutine calc_phase_change
     ! removes the cycles which appear when the conductivities of the phases differ (the heat flux in a cell which melts depends 
     ! on its liquid fraction). The conductivity is then frozen and the iteration on h converges for it. 
     if( kit <= 3 ) then
-      pc_flk = pc_fl(1:numCells)
+      pc_flk(1:numCells) = pc_fl(1:numCells)
     else
-      pc_flk = pc_flk + 0.5_dp**(kit-3)*( pc_fl(1:numCells) - pc_flk )
+      pc_flk(1:numCells) = pc_flk(1:numCells) + 0.5_dp**(kit-3)*( pc_fl(1:numCells) - pc_flk(1:numCells) )
     endif
+    call halo_exchange( fine_halo, pc_flk )
 
     call pc_assemble
 
@@ -488,7 +508,9 @@ subroutine calc_phase_change
     do inp=1,numCells
       pc_dhmax = max( pc_dhmax, abs( pc_h(inp) - pc_hk(inp) ) )
     enddo
-    pc_dhmax = pc_dhmax / max( Lc, 1.0_dp )
+    pc_dhmax = par_max( pc_dhmax ) / max( Lc, 1.0_dp )
+
+    call halo_exchange( fine_halo, pc_h )
 
     if( pc_dhmax < pc_tolF ) exit
 
@@ -501,8 +523,8 @@ subroutine calc_phase_change
   call pc_boundary_fraction
   call pc_update_sink
 
-  fimin = minval( T(1:numCells) )
-  fimax = maxval( T(1:numCells) )
+  fimin = par_min( minval( T(1:numCells) ) )
+  fimax = par_max( maxval( T(1:numCells) ) )
 
   write(6,'(2x,es11.4,a,es11.4,a,f8.5,a,es9.2,a,i0,a)') fimin,' <= Temperature <= ',fimax, &
         ',  melt fraction = ', pc_melt_fraction(), ',  d(h) = ', pc_dhmax, ' in ', pc_nsub, ' Newton iterations'
@@ -541,6 +563,8 @@ subroutine pc_prepare
   call pc_wall_temperature
   call pc_boundary_enthalpy
 
+  call halo_exchange( fine_halo, pc_h )
+
   call grad(T,dTdxi)
   call grad(pc_h,pc_dhdxi)
 
@@ -571,6 +595,41 @@ subroutine pc_prepare
                      T, dTdxi, 1.0_dp, cap, can, suadd )
 
     pc_sd(i) = suadd
+
+  enddo
+
+!
+! > Process faces (parallel run): the neighbour is a halo cell
+!
+  do ib=1,numBoundaries
+
+    if ( bctype(ib) /= 'process' ) cycle
+
+    do i=1,nfaces(ib)
+
+      iface = startFace(ib) + i
+      ijp = owner(iface)
+      ijn = iBndValueStart(ib) + i
+
+      call facefluxsc( iface, ijp, ijn, &
+                       xf(iface), yf(iface), zf(iface), &
+                       arx(iface), ary(iface), arz(iface), &
+                       flmass(iface), facint(iface), gam, cSchemeT, &
+                       pc_h, pc_dhdxi, 0.0_dp, cap, can, suadd )
+
+      pc_cn(iface)  = can
+      pc_cpn(iface) = cap
+      pc_sc(iface)  = suadd
+
+      call facefluxsc( iface, ijp, ijn, &
+                       xf(iface), yf(iface), zf(iface), &
+                       arx(iface), ary(iface), arz(iface), &
+                       0.0_dp, facint(iface), gam, cSchemeT, &
+                       T, dTdxi, 1.0_dp, cap, can, suadd )
+
+      pc_sd(iface) = suadd
+
+    enddo
 
   enddo
 
@@ -711,6 +770,37 @@ subroutine pc_assemble
   enddo
 
 !
+! > Process faces (parallel run): only the row of the owner cell, the other side is assembled by the neighbour process
+!
+  do ib=1,numBoundaries
+
+    if ( bctype(ib) /= 'process' ) cycle
+
+    do i=1,nfaces(ib)
+
+      iface = startFace(ib) + i
+      ijp = owner(iface)
+      ijn = iBndValueStart(ib) + i
+
+      kp = pc_ks + (pc_kl-pc_ks)*pc_flk(ijp)
+      kn = pc_ks + (pc_kl-pc_ks)*pc_flk(ijn)
+      kf = 1.0_dp / ( (1.0_dp-facint(iface))/kp + facint(iface)/kn )
+
+      dcf = kf / pc_cp
+      de = dcf * Df(iface)
+
+      a( kpro(iface-numInnerFaces) ) = pc_cn(iface) - de*pc_tau(ijn)
+
+      k = diag(ijp)
+      a(k) = a(k) - pc_cn(iface) + de*pc_tau(ijp)
+
+      su(ijp) = su(ijp) - de*( pc_c(ijp) - pc_c(ijn) ) + pc_sc(iface) + dcf*pc_sd(iface)
+
+    enddo
+
+  enddo
+
+!
 ! > Boundary conditions
 !
   iWall = 0
@@ -824,6 +914,8 @@ subroutine pc_boundary_enthalpy
 
   do ib=1,numBoundaries
 
+    if( bctype(ib) == 'process' ) cycle
+
     given = bctype(ib) == 'inlet' .or. ( bctype(ib) == 'wall' .and. bcDFraction(7,ib) == 1.0_dp )
 
     do i=1,nfaces(ib)
@@ -880,6 +972,7 @@ subroutine pc_boundary_fraction
   integer :: ib, i, iface, ijb
 
   do ib=1,numBoundaries
+    if( bctype(ib) == 'process' ) cycle
     do i=1,nfaces(ib)
       iface = startFace(ib) + i
       ijb = iBndValueStart(ib) + i
@@ -904,7 +997,7 @@ function pc_melt_fraction() result( fm )
 
   real(dp) :: fm
 
-  fm = sum( pc_fl(1:numCells)*vol(1:numCells) ) / sum( vol(1:numCells) )
+  fm = par_sum( sum( pc_fl(1:numCells)*vol(1:numCells) ) ) / par_sum( sum( vol(1:numCells) ) )
 
 end function
 
@@ -930,6 +1023,7 @@ function pc_total_enthalpy() result( E )
   do inp=1,numCells
     E = E + den(inp)*vol(inp)*( pc_cp*T(inp) + pc_L*pc_fl(inp) )
   enddo
+  E = par_sum( E )
 
 end function
 
@@ -957,7 +1051,7 @@ subroutine pc_monitor
 ! Local variables
 !
   integer :: ib, i, iface, ijp, ijb, iWall
-  real(dp) :: Qwall, E, kp, scal, umax, imb
+  real(dp) :: Qwall, E, kp, scal, umax, imb, Vliq, Tmn, Tmx, fmelt
 
   if( .not. phaseChange ) return
 
@@ -987,6 +1081,8 @@ subroutine pc_monitor
 
   enddo
 
+  Qwall = par_sum( Qwall )
+
   ! Heat which entered in this time step, consistent with the time discretization of the enthalpy equation:
   ! BDF1: E^n - E^(n-1) = Q dt; BDF2: E^n - E^(n-1) = ( E^(n-1) - E^(n-2) )/3 + 2/3 Q dt.
   if( bdf .or. itime == itimes ) then
@@ -1001,11 +1097,18 @@ subroutine pc_monitor
   scal = max( abs(E), abs(pc_Eacc), small )
   imb = ( E - pc_Eacc ) / scal
 
-  umax = sqrt( maxval( u(1:numCells)**2 + v(1:numCells)**2 + w(1:numCells)**2 ) )
+  umax = sqrt( par_max( maxval( u(1:numCells)**2 + v(1:numCells)**2 + w(1:numCells)**2 ) ) )
+
+  Vliq = par_sum( sum( pc_fl(1:numCells)*vol(1:numCells) ) )
+  Tmn = par_min( minval(T(1:numCells)) )
+  Tmx = par_max( maxval(T(1:numCells)) )
+  fmelt = pc_melt_fraction()
+
+  if( myid /= 0 ) return
 
   write(pc_unit,'(es14.6,i8,2es14.6,3es14.6,es14.6,3es14.6,es12.3,i5)') &
-        time, itime, pc_melt_fraction(), sum( pc_fl(1:numCells)*vol(1:numCells) ), &
-        minval(T(1:numCells)), maxval(T(1:numCells)), umax, Qwall, E, pc_Eacc, imb, pc_dhmax, pc_nsub
+        time, itime, fmelt, Vliq, &
+        Tmn, Tmx, umax, Qwall, E, pc_Eacc, imb, pc_dhmax, pc_nsub
 
   flush( pc_unit )
 

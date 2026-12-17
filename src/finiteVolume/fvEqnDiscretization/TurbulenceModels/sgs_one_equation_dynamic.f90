@@ -38,6 +38,7 @@ module sgs_one_equation_dynamic
   use types
   use parameters
   use geometry
+  use mpi_module, only: halo_exchange, fine_halo, isproc, par_sum, par_min, par_max
   use variables
   use gradients
   use TurbModelData, only: TurbModel
@@ -94,6 +95,14 @@ subroutine allocate_and_initialise
     nbcount(ijp) = nbcount(ijp) + 1.0_dp;  nbcount(ijn) = nbcount(ijn) + 1.0_dp
     m2(ijp) = m2(ijp) + d2;  m2(ijn) = m2(ijn) + d2
   enddo
+  ! Neighbours across the process faces (parallel run): the halo slot holds the centre of the neighbour cell
+  do i=numInnerFaces+1,numFaces
+    if ( .not. isproc(i-numInnerFaces) ) cycle
+    ijp = owner(i);  ijn = numCells + i - numInnerFaces
+    d2 = (xc(ijn)-xc(ijp))**2 + (yc(ijn)-yc(ijp))**2 + (zc(ijn)-zc(ijp))**2
+    nbcount(ijp) = nbcount(ijp) + 1.0_dp
+    m2(ijp) = m2(ijp) + d2
+  enddo
 
   do inp=1,numCells
     delta(inp) = vol(inp)**(1.0_dp/3.0_dp)
@@ -104,7 +113,8 @@ subroutine allocate_and_initialise
   ceps = CEPS0
   first = .false.
 
-  write(*,'(a,2(1x,f7.3))') '  **SGS dynamic model: test filter width ratio, min and max over cells:', minval(ratio), maxval(ratio)
+  write(*,'(a,2(1x,f7.3))') '  **SGS dynamic model: test filter width ratio, min and max over cells:', &
+        par_min(minval(ratio)), par_max(maxval(ratio))
 
 end subroutine
 
@@ -117,6 +127,13 @@ subroutine test_filter( phi, phih )
   real(dp), dimension(numCells), intent(in) :: phi
   real(dp), dimension(numCells), intent(out) :: phih
   integer :: i, ijp, ijn
+  real(dp), dimension(:), allocatable :: pt
+
+  ! Copy with the halo values (parallel run)
+  allocate( pt(numTotal) )
+  pt = 0.0_dp
+  pt(1:numCells) = phi
+  call halo_exchange( fine_halo, pt )
 
   phih = phi
   do i=1,numInnerFaces
@@ -124,6 +141,11 @@ subroutine test_filter( phi, phih )
     phih(ijp) = phih(ijp) + phi(ijn)
     phih(ijn) = phih(ijn) + phi(ijp)
   enddo
+  do i=numInnerFaces+1,numFaces
+    if ( .not. isproc(i-numInnerFaces) ) cycle
+    phih(owner(i)) = phih(owner(i)) + pt(numCells+i-numInnerFaces)
+  enddo
+  deallocate( pt )
   phih = phih/nbcount
 
 end subroutine
@@ -234,8 +256,8 @@ subroutine dynamic_coefficients
     ceps(inp) = URF_C*ceps_new + (1.0_dp-URF_C)*ceps(inp)
   enddo
 
-  write(*,'(2x,a,f7.4,a,f7.4,a,f7.3,a,f7.3)') 'Ck: mean ', sum(ck)/numCells, ' max ', maxval(ck), '   Ceps: mean ', &
-        sum(ceps)/numCells, ' max ', maxval(ceps)
+  write(*,'(2x,a,f7.4,a,f7.4,a,f7.3,a,f7.3)') 'Ck: mean ', par_sum(sum(ck))/par_sum(numCells), ' max ', par_max(maxval(ck)), &
+        '   Ceps: mean ', par_sum(sum(ceps))/par_sum(numCells), ' max ', par_max(maxval(ceps))
 
   deallocate( uh, vh, wh, s2, s2h, g2, g2h, rk, rkh, wk, Lij, Sh, SqS, SqSh, Mij, LM, MM )
 

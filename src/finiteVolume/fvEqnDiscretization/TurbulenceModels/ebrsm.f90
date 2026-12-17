@@ -28,6 +28,7 @@ module ebrsm
   use types
   use parameters
   use geometry
+  use mpi_module, only: par_max
   use variables
   use TurbModelData, only: TurbModel
   use turb_transport
@@ -75,7 +76,7 @@ subroutine calcsc_alpha
   real(dp) :: nu, ll, lmax, szeta
 
   nu = viscos/densit
-  lmax = maxval( wallDistance(1:numCells) )   ! length scale cannot exceed the size of the domain
+  lmax = par_max( maxval( wallDistance(1:numCells) ) )   ! length scale cannot exceed the size of the domain
 
   do inp=1,numCells
     szeta = sqrt(6.0_dp)*0.22_dp*twothirds*magStrain(inp) + small                      ! realizability bound as in zeta-f

@@ -236,13 +236,13 @@ subroutine create_fields
 
   if( lturb .and. (calcEn.or.calct) ) then
 
-    allocate(utt(numCells),stat=ierr) 
+    allocate(utt(numTotal),stat=ierr)
       if(ierr /= 0)write(*,*)"allocation error: utt" 
 
-    allocate(vtt(numCells),stat=ierr) 
+    allocate(vtt(numTotal),stat=ierr)
       if(ierr /= 0)write(*,*)"allocation error: vtt" 
 
-    allocate(wtt(numCells),stat=ierr) 
+    allocate(wtt(numTotal),stat=ierr)
       if(ierr /= 0)write(*,*)"allocation error: wtt"
 
       if (ltransient) then
@@ -421,7 +421,8 @@ subroutine create_fields
   !   if(ierr /= 0)write(*,*)"allocation error: phimin" 
 
   ! Allocating arrays for linear solvers
-  allocate( res(numCells), reso(numCells), pk(numCells), uk(numCells), zk(numCells), vk(numCells), d(numCells), stat=ierr)
+  ! pk, zk, uk, vk are multiplied by the matrix, which has halo columns in a parallel run: they have numTotal elements
+  allocate( res(numCells), reso(numCells), pk(numTotal), uk(numTotal), zk(numTotal), vk(numTotal), d(numCells), stat=ierr)
     if(ierr /= 0)write(*,*)"allocation error: arrays for linear solvers" 
 
 end subroutine

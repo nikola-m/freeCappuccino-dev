@@ -922,6 +922,7 @@ subroutine adjustMassFlow
   use geometry, only: numBoundaries, owner, bctype, nfaces, startFace, iBndValueStart, arx, ary, arz
   use variables, only: u,v,w,flmass,den
   use hemodynamic_inflow, only: split_active, outflow_split
+  use mpi_module, only: par_sum
 
   implicit none
 
@@ -967,6 +968,9 @@ subroutine adjustMassFlow
 
   enddo
 
+
+  ! Parallel run: outlet mass flow summed over all subdomains
+  flowo = par_sum( flowo )
 
   ! Correct mass flux to satisfy global mass conservation & add to source
   fac = flomas/(flowo+small)
@@ -1016,7 +1020,7 @@ subroutine facefluxCompressible( ijp, ijn, xf, yf, zf, fm, lambda, fi, dfidxi, c
   real(dp), intent(in) :: fm            ! mass flow
   real(dp), intent(in) :: lambda        ! interpolation factor
   real(dp), dimension(numTotal), intent(in) :: fi ! this is pressure correction of course...
-  real(dp), dimension(3,numCells), intent(in) :: dfidxi ! pressure gradient
+  real(dp), dimension(3,numTotal), intent(in) :: dfidxi ! pressure gradient
   real(dp), intent(inout) :: cap, can, suadd   ! matrix elements and source value to add to rhs vector su.
 
 

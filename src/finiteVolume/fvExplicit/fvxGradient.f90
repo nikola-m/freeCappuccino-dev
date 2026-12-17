@@ -18,6 +18,7 @@ module fvxGradient
 use types
 use geometry
 use sparse_matrix, only: ia,ja,diag
+use mpi_module, only: isproc, fine_halo, halo_exchange, abort_run
 use tensorFields
 
 implicit none
@@ -324,9 +325,23 @@ implicit none
   real(dp), dimension(numTotal), intent(in) :: phi
   real(dp), dimension(numCells), intent(inout) :: dPhidx,dPhidy,dPhidz
 
+  real(dp), dimension(:), allocatable :: pw   ! field with the halo values (parallel run)
+
   dPhidx = 0.0_dp
   dPhidy = 0.0_dp
   dPhidz = 0.0_dp    
+
+  ! Parallel run: only the Gauss gradient is available in this (tensor field) library
+  if ( fine_halo%n > 0 ) then
+    if ( lstsq .or. lstsq_qr .or. lstsq_dm .or. limiter /= 'no-limit' ) &
+      call abort_run( '  MPI run: tensor field gradients: only Gauss gradients without limiter are parallel.' )
+    allocate( pw(numTotal) )
+    pw = phi
+    call halo_exchange( fine_halo, pw )
+    call grad_gauss(pw,dPhidx,dPhidy,dPhidz)
+    deallocate( pw )
+    return
+  endif
 
   ! Before calling check this
   if ( .not.gauss .and. .not.createdLSQMat ) call create_lsq_grad_matrix
@@ -1627,7 +1642,15 @@ subroutine grad_gauss(u,dUdx,dUdy,dUdz)
       ijp = owner(iface)
       ijb = numCells + i
 
-      call gradbc( arx(iface), ary(iface), arz(iface), u(ijb), dudx(ijp), dudy(ijp), dudz(ijp) )
+      if ( isproc(i) ) then
+        ! Process face (parallel run): linear interpolation between the owner and the halo cell value
+        dfxe = ( u(ijp) + ( u(ijb)-u(ijp) )*facint(iface) )
+        dudx(ijp) = dudx(ijp) + dfxe*arx(iface)
+        dudy(ijp) = dudy(ijp) + dfxe*ary(iface)
+        dudz(ijp) = dudz(ijp) + dfxe*arz(iface)
+      else
+        call gradbc( arx(iface), ary(iface), arz(iface), u(ijb), dudx(ijp), dudy(ijp), dudz(ijp) )
+      endif
 
     enddo
 

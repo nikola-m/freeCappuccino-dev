@@ -69,6 +69,7 @@ module mpi_module
   end type
 
   type(halo_t), save :: fine_halo   ! the mesh of module geometry: slot = iBndValueStart(ib)+i
+  logical, allocatable :: isproc(:)    ! [numBoundaryFaces] the boundary face belongs to a 'process' patch (set in setup_process_connectivity)
 
   integer, private :: ntags = 0
 
@@ -192,24 +193,34 @@ end function
 ! Process connectivity of the mesh in module geometry
 !=======================================================================================================
 
-subroutine setup_process_connectivity
+subroutine setup_process_connectivity(fmap)
 !
 ! After read_mesh: the 'process' patches, their neighbour ranks (polyMesh/process), the legacy buffer data,
 ! fine_halo, the global numbering (polyMesh/cellmap, facemap), and the centres of the halo cells in
 ! geometry:xcb, ycb, zcb (the halo exchange of the cell centres). In a serial run only the global sizes are set.
 !
   use geometry, only: numCells, numFaces, numInnerFaces, numBoundaries, nfaces, startFace, iBndValueStart, &
-                      owner, bctype, xc, yc, zc, xcb, ycb, zcb
+                      owner, bctype, xc, yc, zc, xcb, ycb, zcb, vol
   use utils, only: get_unit
   implicit none
 
+  integer, intent(in), optional :: fmap(:)   ! AMI: face number in the file of the mesh -> face number now (0: removed)
   integer :: ib, i, k, u, ios, iface, nconn, kk
+  integer, allocatable :: gtmp(:)
   integer, allocatable :: ranks(:), counts(:), cells(:), slots(:)
   character(len=256) :: line
   real(dp), allocatable :: w(:,:)
 
   numCellsGlobal = numCells
   numFacesGlobal = numFaces
+
+  if ( allocated(isproc) ) deallocate( isproc )
+  allocate( isproc(numFaces-numInnerFaces) )
+  isproc = .false.
+  do ib = 1, numBoundaries
+    if ( bctype(ib) == 'process' ) isproc( startFace(ib)+1-numInnerFaces : startFace(ib)+nfaces(ib)-numInnerFaces ) = .true.
+  enddo
+
   if ( .not. parallel ) then
     if ( any( bctype(1:numBoundaries) == 'process' ) ) &
       call abort_run( "  The mesh has 'process' patches: run the parallel executable with mpirun." )
@@ -278,9 +289,29 @@ subroutine setup_process_connectivity
   read(u,'(a)') line
   read(u,*) numFacesGlobal
   allocate( faceGlobal(numFaces) )
-  do i = 1, numFaces
-    read(u,*) faceGlobal(i)
-  enddo
+  if ( present(fmap) ) then
+    ! Faces of the AMI supermesh have no number in the global mesh: they get numbers beyond the global ones
+    allocate( gtmp(size(fmap)) )
+    do i = 1, size(fmap)
+      read(u,*) gtmp(i)
+    enddo
+    faceGlobal = 0
+    do i = 1, size(fmap)
+      if ( fmap(i) > 0 ) faceGlobal(fmap(i)) = gtmp(i)
+    enddo
+    k = numFacesGlobal
+    do i = 1, numFaces
+      if ( faceGlobal(i) == 0 ) then
+        k = k + 1
+        faceGlobal(i) = k
+      endif
+    enddo
+    deallocate( gtmp )
+  else
+    do i = 1, numFaces
+      read(u,*) faceGlobal(i)
+    enddo
+  endif
   close(u)
 
   ! Centres of the halo cells
@@ -296,6 +327,17 @@ subroutine setup_process_connectivity
   enddo
   deallocate( w )
 
+  ! xc, yc, zc have numTotal elements: the halo slots hold the centres of the halo cells (xc(ijn) of a process face
+  ! is then valid like for an inner face)
+  xc(numCells+1:numCells+size(xcb)) = xcb
+  yc(numCells+1:numCells+size(xcb)) = ycb
+  zc(numCells+1:numCells+size(xcb)) = zcb
+
+  ! Volumes of the halo cells (needed in the Rhie-Chow coefficients at process faces)
+  call halo_exchange( fine_halo, vol )
+
+  call process_face_geometry
+
   if ( myid == 0 ) then
     write(*,'(a,i0,a)') '  Parallel run: ', nproc, ' processes (MPI), domain decomposition'
     write(*,'(a,i0,a,i0)') '  Global mesh: cells ', numCellsGlobal, ', faces ', numFacesGlobal
@@ -308,6 +350,56 @@ subroutine setup_process_connectivity
                                   ', imbalance max/mean ', real(i,dp)*nproc/real(numCellsGlobal,dp)
     write(*,'(a)') ' '
   endif
+
+end subroutine
+
+
+subroutine process_face_geometry
+!
+! Interpolation factor facint(iface) and the diffusion coefficient Df(iface) = Sf.Sf/(Sf.dPN) of the faces of the process
+! patches (iface = numInnerFaces+1 ... , where neighbour cell = the halo cell, centre xc(numCells+k)): the same
+! formulas as for the inner faces in geometry (interpolation_coeff_variant), so that a process face is an inner face for
+! the discretization routines. facint and Df have numFaces elements. Both sides of a process face compute the same values.
+!
+  use geometry, only: numInnerFaces, numBoundaries, nfaces, startFace, iBndValueStart, owner, bctype, &
+                      xc, yc, zc, xf, yf, zf, arx, ary, arz, facint, Df, x, y, z, node, find_intersection_point, &
+                      interpolation_coeff_variant
+  implicit none
+
+  integer :: ib, i, iface, inp, inn
+  real(dp) :: xpn, ypn, zpn, dpn, djp, djn, xjp, yjp, zjp, are
+
+  do ib = 1, numBoundaries
+    if ( bctype(ib) /= 'process' ) cycle
+    do i = 1, nfaces(ib)
+      iface = startFace(ib) + i
+      inp = owner(iface)
+      inn = iBndValueStart(ib) + i
+
+      if ( interpolation_coeff_variant == 1 ) then
+        xpn = xc(inn)-xc(inp); ypn = yc(inn)-yc(inp); zpn = zc(inn)-zc(inp)
+        dpn = sqrt( xpn**2 + ypn**2 + zpn**2 )
+        call find_intersection_point( x(node(1,iface)), y(node(1,iface)), z(node(1,iface)), &
+                                      x(node(2,iface)), y(node(2,iface)), z(node(2,iface)), &
+                                      x(node(3,iface)), y(node(3,iface)), z(node(3,iface)), &
+                                      xc(inp),yc(inp),zc(inp), xc(inn),yc(inn),zc(inn), xjp,yjp,zjp )
+        djn = sqrt( (xjp-xc(inp))**2 + (yjp-yc(inp))**2 + (zjp-zc(inp))**2 )
+        facint(iface) = djn / dpn
+      elseif ( interpolation_coeff_variant == 2 ) then
+        djp = sqrt( (xf(iface)-xc(inp))**2 + (yf(iface)-yc(inp))**2 + (zf(iface)-zc(inp))**2 )
+        djn = sqrt( (xf(iface)-xc(inn))**2 + (yf(iface)-yc(inn))**2 + (zf(iface)-zc(inn))**2 )
+        facint(iface) = djp / ( djp + djn )
+      else
+        djp = abs( arx(iface)*(xf(iface)-xc(inp)) + ary(iface)*(yf(iface)-yc(inp)) + arz(iface)*(zf(iface)-zc(inp)) )
+        dpn = abs( arx(iface)*(xc(inn)-xc(inp)) + ary(iface)*(yc(inn)-yc(inp)) + arz(iface)*(zc(inn)-zc(inp)) )
+        facint(iface) = djp / dpn
+      endif
+
+      xpn = xc(inn)-xc(inp); ypn = yc(inn)-yc(inp); zpn = zc(inn)-zc(inp)
+      are = arx(iface)**2 + ary(iface)**2 + arz(iface)**2
+      Df(iface) = are / ( arx(iface)*xpn + ary(iface)*ypn + arz(iface)*zpn )
+    enddo
+  enddo
 
 end subroutine
 
@@ -444,9 +536,74 @@ subroutine halo_exchange_2d(h, a)
 end subroutine
 
 
+subroutine halo_add(h, a)
+!
+! The reverse of halo_exchange_1d: what was accumulated in the halo slots of a (contributions for the cells of the
+! neighbouring processes) is added to the cells h%cell(i) of the neighbour, and the slots are cleared.
+!
+  implicit none
+  type(halo_t), intent(inout) :: h
+  real(dp), intent(inout) :: a(:)
+  integer :: i
+  if ( h%n == 0 ) return
+  call halo_reserve( h, 1 )
+  do i = 1, h%n
+    h%sbuf(i) = a(h%slot(i))
+    a(h%slot(i)) = 0.0_dp
+  enddo
+  call halo_start( h, 1 )
+  call halo_finish( h )
+  do i = 1, h%n
+    a(h%cell(i)) = a(h%cell(i)) + h%rbuf(i)
+  enddo
+end subroutine
+
+
 !=======================================================================================================
 ! Reductions (all processes get the result)
 !=======================================================================================================
+
+integer function local_cell(ig)
+!
+! Local index of the cell with the (case-global) index ig; 0 if the cell belongs to another process.
+! In a serial run the index is returned unchanged.
+!
+  implicit none
+  integer, intent(in) :: ig
+  integer :: i
+  local_cell = 0
+  if ( .not. parallel ) then
+    local_cell = ig
+    return
+  endif
+  if ( .not. allocated(cellGlobal) ) return
+  do i = 1, size(cellGlobal)
+    if ( cellGlobal(i) == ig ) then
+      local_cell = i
+      return
+    endif
+  enddo
+end function
+
+
+real(dp) function global_cell_value(f, ig)
+!
+! Value of the field f in the cell with the case-global index ig, known on all processes.
+!
+  implicit none
+  real(dp), intent(in) :: f(:)
+  integer, intent(in) :: ig
+  integer :: il
+  il = local_cell(ig)
+  if ( .not. parallel ) then
+    global_cell_value = f(ig)
+    return
+  endif
+  global_cell_value = 0.0_dp
+  if ( il > 0 ) global_cell_value = f(il)
+  global_cell_value = par_sum( global_cell_value )
+end function
+
 
 real(dp) function par_sum_r(x)
   implicit none

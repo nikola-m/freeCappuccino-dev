@@ -96,7 +96,7 @@ module mesh_cutter
     integer :: nMaxFacePts = 0                             ! largest number of points of a face
   end type
 
-  integer, parameter, public :: fnmax = nomax
+  ! fnmax (the face size limit) was nomax, a compile-time constant; nomax is now set when the mesh is read.
 
   ! Reason of the last refused cut of polymesh_cut_cell (for diagnostics), 0 after a successful cut.
   integer, public :: cut_reason = 0

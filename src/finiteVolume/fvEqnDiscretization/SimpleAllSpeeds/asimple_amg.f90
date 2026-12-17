@@ -23,6 +23,8 @@ module asimple_amg
 !    This module is independent of block_amg (which is left untouched).
 !
   use types
+  use mpi_module, only: halo_exchange, fine_halo, par_sum
+  use geometry, only: numTotal
 
   implicit none
 
@@ -52,6 +54,12 @@ module asimple_amg
   integer, save :: nlev = 0
   real(dp), allocatable, save :: lu(:,:)          ! dense LU of the coarsest matrix
   integer,  allocatable, save :: piv(:)
+  ! Parallel run: the hierarchy is built from the subdomain-local part of the matrix (columns <= n, additive Schwarz type
+  ! preconditioner). The Krylov matvec uses the whole matrix, including the columns of halo cells, kept in hia/hja/ha.
+  integer, save :: nhalo = 0
+  integer,  allocatable, save :: hia(:), hja(:)
+  real(dp), allocatable, save :: ha(:)
+  real(dp), allocatable, save :: xe(:)
 
 contains
 
@@ -83,17 +91,29 @@ subroutine amg_setup( n, ia, ja, a )
   integer,  intent(in) :: n, ia(n+1), ja(*)
   real(dp), intent(in) :: a(*)
 
-  integer :: l, i, k, nnz
+  integer :: l, i, k, nnz, nl, kl, kh
 
   if ( allocated(lev) ) deallocate( lev )
   allocate( lev(pamg_max_levels) )
 
-  ! Finest level: copy of the code's matrix
+  ! Finest level: copy of the code's matrix, without the columns of halo cells (ja > n)
   nnz = ia(n+1)-1
-  call alloc_level( lev(1), n, nnz )
-  lev(1)%ia = ia(1:n+1)
-  lev(1)%ja = ja(1:nnz)
-  lev(1)%a  = a(1:nnz)
+  nhalo = count( ja(1:nnz) > n )
+  nl = nnz - nhalo
+  call alloc_level( lev(1), n, nl )
+  if ( allocated(hia) ) deallocate( hia, hja, ha )
+  allocate( hia(n+1), hja(nhalo), ha(nhalo) )
+  lev(1)%ia(1) = 1;  hia(1) = 1;  kl = 0;  kh = 0
+  do i = 1, n
+    do k = ia(i), ia(i+1)-1
+      if ( ja(k) <= n ) then
+        kl = kl + 1;  lev(1)%ja(kl) = ja(k);  lev(1)%a(kl) = a(k)
+      else
+        kh = kh + 1;  hja(kh) = ja(k);  ha(kh) = a(k)
+      endif
+    enddo
+    lev(1)%ia(i+1) = kl + 1;  hia(i+1) = kh + 1
+  enddo
   call find_diag( lev(1) )
 
   nlev = 1
@@ -419,12 +439,21 @@ subroutine matvec( x, y )
   implicit none
   real(dp), intent(in)  :: x(:)
   real(dp), intent(out) :: y(:)
-  integer :: i, k
+  integer :: i, k, n
   real(dp) :: s
-  do i = 1, lev(1)%n
+  n = lev(1)%n
+  if ( nhalo > 0 ) then
+    if ( .not. allocated(xe) ) allocate( xe(numTotal) )
+    xe(1:n) = x(1:n)
+    call halo_exchange( fine_halo, xe )
+  endif
+  do i = 1, n
     s = 0.0_dp
     do k = lev(1)%ia(i), lev(1)%ia(i+1)-1
       s = s + lev(1)%a(k)*x( lev(1)%ja(k) )
+    enddo
+    do k = hia(i), hia(i+1)-1
+      s = s + ha(k)*xe( hja(k) )
     enddo
     y(i) = s
   enddo
@@ -451,15 +480,16 @@ subroutine fgmres( rhs, x, tolRel, tolAbs, maxit, res0, res, its )
 
   integer :: n, m, i, j, k, iter
   real(dp), allocatable :: V(:,:), Z(:,:), H(:,:), cs(:), sn(:), g(:), y(:), r(:), w(:)
-  real(dp) :: beta, tmp, target
+  real(dp) :: beta, tmp, target, ng
 
   n = size(x)
+  ng = par_sum( real(n,dp) )
   m = pamg_restart
   allocate( V(n,m+1), Z(n,m), H(m+1,m), cs(m), sn(m), g(m+1), y(m), r(n), w(n) )
 
   call matvec( x, w )
   r = rhs - w
-  res0 = sum( abs(r) )
+  res0 = par_sum( sum( abs(r) ) )
   res  = res0
   its  = 0
   target = max( tolAbs, tolRel*res0 )
@@ -470,7 +500,7 @@ subroutine fgmres( rhs, x, tolRel, tolAbs, maxit, res0, res, its )
 
   iter = 0
   outer: do
-    beta = sqrt( sum(r*r) )
+    beta = sqrt( par_sum( sum(r*r) ) )
     if ( beta <= 0.0_dp ) exit
     V(:,1) = r/beta
     g = 0.0_dp;  g(1) = beta
@@ -484,10 +514,10 @@ subroutine fgmres( rhs, x, tolRel, tolAbs, maxit, res0, res, its )
       call matvec( Z(:,j), w )
       ! Modified Gram-Schmidt
       do i = 1, j
-        H(i,j) = dot_product( w, V(:,i) )
+        H(i,j) = par_sum( dot_product( w, V(:,i) ) )
         w = w - H(i,j)*V(:,i)
       enddo
-      H(j+1,j) = sqrt( sum(w*w) )
+      H(j+1,j) = sqrt( par_sum( sum(w*w) ) )
       if ( H(j+1,j) > 1.0e-300_dp ) V(:,j+1) = w/H(j+1,j)
       ! Previous Givens rotations
       do i = 1, j-1
@@ -506,7 +536,7 @@ subroutine fgmres( rhs, x, tolRel, tolAbs, maxit, res0, res, its )
       g(j+1) = -sn(j)*g(j)
       g(j)   =  cs(j)*g(j)
       ! L2 estimate is used inside the loop; the L1 norm is evaluated at the end of the restart cycle
-      if ( abs(g(j+1)) <= target/sqrt(real(n,dp)) .or. iter >= maxit ) exit
+      if ( abs(g(j+1)) <= target/sqrt(ng) .or. iter >= maxit ) exit
     enddo
 
     ! Solve upper triangular system and update
@@ -523,7 +553,7 @@ subroutine fgmres( rhs, x, tolRel, tolAbs, maxit, res0, res, its )
 
     call matvec( x, w )
     r = rhs - w
-    res = sum( abs(r) )
+    res = par_sum( sum( abs(r) ) )
     its = iter
     if ( res <= target .or. iter >= maxit ) exit outer
   enddo outer

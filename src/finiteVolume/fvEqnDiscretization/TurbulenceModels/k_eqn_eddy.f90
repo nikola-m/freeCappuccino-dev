@@ -63,12 +63,13 @@ subroutine calcsc(fi,dfidxi,ifi)
 
   use sparse_matrix
   use linear_solvers
+  use mpi_module, only: halo_exchange, fine_halo, par_min, par_max
   
   implicit none
 
   integer, intent(in) :: ifi
   real(dp), dimension(numTotal) :: fi
-  real(dp), dimension(3,numCells) :: dfidxi
+  real(dp), dimension(3,numTotal) :: dfidxi
 
 !
 ! Local variables
@@ -102,6 +103,13 @@ subroutine calcsc(fi,dfidxi,ifi)
   tolRel = TurbModel%Scalar( ifi )%tolRel
 
   prtr = 1.0_dp
+
+! Parallel run: halo cell values of the fields used on the process faces
+  if ( fine_halo%n > 0 ) then
+    call halo_exchange( fine_halo, fi )
+    call halo_exchange( fine_halo, vis )
+    call halo_exchange( fine_halo, den )
+  endif
 
 ! Calculate gradient: 
   call grad(fi,dfidxi)
@@ -260,6 +268,30 @@ subroutine calcsc(fi,dfidxi,ifi)
     su(ijp) = su(ijp) + suadd
     su(ijn) = su(ijn) - suadd 
 
+  enddo
+
+  ! Process faces (parallel run): the neighbour is a halo cell, only the row of the owner cell is assembled
+  do ib=1,numBoundaries
+    if ( bctype(ib) /= 'process' ) cycle
+    do i=1,nfaces(ib)
+      iface = startFace(ib) + i
+      ijp = owner(iface)
+      ijn = iBndValueStart(ib) + i
+
+      viste = ( vis(ijp) + (vis(ijn)-vis(ijp))*facint(iface) )-viscos
+      dcoef = viscos+viste*prtr
+
+      call facefluxsc( iface, ijp, ijn, &
+                       xf(iface), yf(iface), zf(iface), &
+                       arx(iface), ary(iface), arz(iface), &
+                       flmass(iface), facint(iface), gam, &
+                       TurbModel%Scalar( ifi )%cScheme, &
+                       fi, dfidxi, dcoef, cap, can, suadd )
+
+      a( kpro(iface-numInnerFaces) ) = can
+      a( diag(ijp) ) = a( diag(ijp) ) - can
+      su(ijp) = su(ijp) + suadd
+    enddo
   enddo
 
    !
@@ -430,6 +462,18 @@ subroutine calcsc(fi,dfidxi,ifi)
         su(ijn) = su(ijn) - a(k)*teo(ijp)
     enddo
 
+    ! Process faces (parallel run)
+    if ( fine_halo%n > 0 ) then
+      call halo_exchange( fine_halo, teo )
+      do ib=1,numBoundaries
+        if ( bctype(ib) /= 'process' ) cycle
+        do i=1,nfaces(ib)
+          iface = startFace(ib) + i
+          su(owner(iface)) = su(owner(iface)) - a( kpro(iface-numInnerFaces) )*teo( iBndValueStart(ib) + i )
+        enddo
+      enddo
+    endif
+
     do ijp=1,numCells
         apotime=den(ijp)*vol(ijp)/timestep
         off_diagonal_terms = sum( a( ia(ijp) : ia(ijp+1)-1 ) ) - a(diag(ijp))
@@ -469,8 +513,8 @@ subroutine calcsc(fi,dfidxi,ifi)
 
 
 ! Report range of scalar values and clip if negative
-  fimin = minval(fi)
-  fimax = maxval(fi)
+  fimin = par_min( minval(fi) )
+  fimax = par_max( maxval(fi) )
 
   write(6,'(2x,es11.4,a,es11.4)') fimin,' <= k <= ',fimax
 

@@ -32,6 +32,7 @@ subroutine writefiles
   use wall_hemodynamics, only: hemo_write_patch, hemo_report
   use node_interpolation, only: interpolate_to_nodes
   use moving_mesh, only: DynamicMesh, mm_write_points
+  use parallel_output, only: parallel_write_index
 
   implicit none
 !
@@ -436,6 +437,8 @@ subroutine writefiles
   enddo ! Boundary loop
 
   if ( hemodynamics ) call hemo_report
+
+  call parallel_write_index( timechar, numBoundaries, bcname, bctype )
 
 end subroutine
 

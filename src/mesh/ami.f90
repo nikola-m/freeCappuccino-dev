@@ -73,6 +73,7 @@ module ami
                       owner, neighbour, node, nnodes, arx, ary, arz, xf, yf, zf, xc, yc, zc, xcb, ycb, zcb, facint, Df,  &
                       interpolation_coeff_variant
   use ami_supermesh
+  use mpi_module, only: parallel, abort_run, halo_exchange, fine_halo, par_any, par_sum, par_max, is_root, numCellsGlobal
 
   implicit none
 
@@ -126,7 +127,7 @@ module ami
   public :: ami_maxpairs, ami_patchA, ami_patchB, ami_tol, ami_cosMin, ami_gap, ami_epsArea, ami_search, ami_verbose
   public :: ami_slide, ami_slide_side, ami_zone, ami_changed, ami_map, ami_nFacesPrev, ami_closure
   public :: ami_interface, nAMI, nAMIfaces, amiface
-  public :: ami_setup, ami_update, ami_remap_faces, ami_AtoB, ami_BtoA
+  public :: ami_find_zone_par, ami_setup, ami_update, ami_remap_faces, ami_AtoB, ami_BtoA
 
 contains
 
@@ -147,6 +148,14 @@ subroutine ami_setup
   do ib=1,numBoundaries
     if ( trim(bctype(ib)) == 'ami' ) np = np + 1
   enddo
+
+  ! Parallel run: the interface is complete in one subdomain (decomposeMesh); the other processes have the patches without faces.
+  if ( parallel .and. np > 0 ) then
+    if ( sum( nfaces( pack( (/ (ib, ib=1,numBoundaries) /), bctype(1:numBoundaries) == 'ami' ) ) ) == 0 ) then
+      nAMI = 0
+      return
+    endif
+  endif
 
   if ( np == 0 ) then
     if ( len_trim(ami_patchA(1)) > 0 .or. len_trim(ami_patchB(1)) > 0 ) &
@@ -223,7 +232,7 @@ subroutine ami_setup
     call ami_init_patches( amiface(k), pairA(k), pairB(k) )
   enddo
 
-  if ( ami_slide ) call ami_find_zone
+  if ( ami_slide .and. .not. parallel ) call ami_find_zone   ! (parallel run: ami_find_zone_par, called after the setup of the halo)
 
   do k=1,nAMI
     call ami_build_interface( amiface(k), .true. )
@@ -623,6 +632,106 @@ subroutine ami_find_zone
 
   write(*,'(a)') ' '
   write(*,'(a,i0,a,i0,a)') '  AMI, sliding interface: the moving region has ', nz, ' of ', numCells, ' cells.'
+
+end subroutine
+
+
+subroutine ami_find_zone_par
+!
+! Parallel run: the region of the mesh that moves in a sliding interface (see ami_find_zone). The seed is the cells at the patch of
+! the moving side, which are all in one subdomain; the flag is propagated through the inner faces of every subdomain (not the
+! supermesh faces) and across the process faces, until nothing changes anywhere. Called by all processes after the halo
+! is set up.
+!
+  use geometry, only: numTotal
+  implicit none
+
+  integer :: i, f, ib, ijp, nInnerBase, nmovg
+  logical :: sideA, changed, ch
+  real(dp), dimension(:), allocatable :: zone
+
+  sideA = ( ami_slide_side == 'A' .or. ami_slide_side == 'a' )
+
+  if ( .not. ( sideA .or. ami_slide_side == 'B' .or. ami_slide_side == 'b' ) ) &
+    call ami_fatal('ami_slide_side has to be A or B.')
+
+  if ( par_max( nAMI ) /= 1 ) call ami_fatal('a sliding interface is supported for a single pair of AMI patches (nAMI = 1).')
+
+  allocate( ami_zone(numCells), zone(numTotal) )
+  zone = 0.0_dp
+
+  if ( nAMI == 1 ) then
+    if ( sideA ) then
+      do i=1,amiface(1)%sA%n
+        zone( amiface(1)%sA%cell(i) ) = 1.0_dp
+      enddo
+    else
+      do i=1,amiface(1)%sB%n
+        zone( amiface(1)%sB%cell(i) ) = 1.0_dp
+      enddo
+    endif
+  endif
+
+  nInnerBase = numInnerFaces - nAMIfaces
+
+  do
+
+    changed = .false.
+
+    do
+      ch = .false.
+      do f=1,nInnerBase
+        if ( ( zone(owner(f)) > 0.5_dp ) .neqv. ( zone(neighbour(f)) > 0.5_dp ) ) then
+          zone(owner(f)) = 1.0_dp
+          zone(neighbour(f)) = 1.0_dp
+          ch = .true.
+        endif
+      enddo
+      if ( .not. ch ) exit
+      changed = .true.
+    enddo
+
+    call halo_exchange( fine_halo, zone )
+
+    do ib=1,numBoundaries
+      if ( trim(bctype(ib)) /= 'process' ) cycle
+      do i=1,nfaces(ib)
+        ijp = owner( startFace(ib) + i )
+        if ( zone( iBndValueStart(ib) + i ) > 0.5_dp .and. zone(ijp) < 0.5_dp ) then
+          zone(ijp) = 1.0_dp
+          changed = .true.
+        endif
+      enddo
+    enddo
+
+    if ( .not. par_any( changed ) ) exit
+
+  enddo
+
+  ami_zone = ( zone(1:numCells) > 0.5_dp )
+
+  ! No cell of the other side may be in the moving region.
+  if ( nAMI == 1 ) then
+    if ( sideA ) then
+      do i=1,amiface(1)%sB%n
+        if ( ami_zone( amiface(1)%sB%cell(i) ) ) call ami_fatal('the two sides of the interface are connected through other ' &
+             //'faces: the region of the moving mesh would include both.')
+      enddo
+    else
+      do i=1,amiface(1)%sA%n
+        if ( ami_zone( amiface(1)%sA%cell(i) ) ) call ami_fatal('the two sides of the interface are connected through other ' &
+             //'faces: the region of the moving mesh would include both.')
+      enddo
+    endif
+  endif
+
+  nmovg = par_sum( count( ami_zone ) )
+  if ( is_root() ) then
+    write(*,'(a)') ' '
+    write(*,'(a,i0,a,i0,a)') '  AMI, sliding interface: the moving region has ', nmovg, ' of ', numCellsGlobal, ' cells.'
+  endif
+
+  deallocate( zone )
 
 end subroutine
 
@@ -1180,14 +1289,21 @@ subroutine ami_insert_faces(talk)
   call move_alloc( itmp, nnodes )
 
   ! Interpolation factor and diffusion coefficient, inner faces.
-  allocate( rtmp(numInnerNew) )
+  ! (size numFaces as in module geometry: in a parallel run the faces of the process patches use them as inner faces)
+  allocate( rtmp(numFacesNew) )
   rtmp = 0.0_dp
   rtmp(1:numInnerOld) = facint(1:numInnerOld)
+  do f=numInnerOld+1,min( numFacesOld, size(facint) )
+    if ( map(f) > 0 ) rtmp(map(f)) = facint(f)
+  enddo
   call move_alloc( rtmp, facint )
 
-  allocate( rtmp(numInnerNew) )
+  allocate( rtmp(numFacesNew) )
   rtmp = 0.0_dp
   rtmp(1:numInnerOld) = Df(1:numInnerOld)
+  do f=numInnerOld+1,min( numFacesOld, size(Df) )
+    if ( map(f) > 0 ) rtmp(map(f)) = Df(f)
+  enddo
   call move_alloc( rtmp, Df )
 
   !
@@ -1587,6 +1703,8 @@ subroutine ami_fatal(msg)
   write(*,'(a)') ' '
   write(*,'(a)') '  Fatal error in AMI: '//trim(msg)
   write(*,'(a)') ' '
+
+  if ( parallel ) call abort_run( '' )
 
   stop
 

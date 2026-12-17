@@ -37,7 +37,13 @@ integer :: ninl ! No. of inlet boundary faces
 integer :: nout ! No. of outlet boundary faces
 integer :: nper ! Stores the number of periodic boundary pairs, which will be treated as a single inner boundary               
 
-integer, parameter :: nomax = 6 !!! Max number of nodes in face - determines size of some arrays, just change this if necessary. 
+! Max number of nodes in a face - it determines the first dimension of the node(nomax,numFaces) array and of some other arrays.
+! It is not a compile-time constant anymore: read_mesh_native finds it by scanning the 'faces' file (largest node count on
+! a face), read_mesh_openfoam uses nomax_floor.  Initial value of 4 is only a placeholder before a mesh is read.
+integer :: nomax = 4
+! Lower bound for nomax, the old compile-time value.  Cutting of cells (mesh_cutter, AMR) and AMI can create faces with
+! more nodes than the input mesh has, e.g. hexahedral meshes (4 nodes) need room for 5-6 node faces.
+integer, parameter :: nomax_floor = 6
 real(dp), parameter :: tiny = 1e-30
 
 ! Mesh file units
@@ -96,19 +102,22 @@ subroutine read_mesh
 !
 ! Simple driver subroutine that calls one of the mesh reading and processing subrouines below, based on the specified format. 
 !
-  if (mesh_format == 'nativeMesh') then
+  if (mesh_format == 'nativeMesh' .or. mesh_format == 'myehurMesh') then
 
+    ! 'myehurMesh' is the native format written by myehur-polymesher (polyhedral, faces with many vertices, non-planar).
+    ! It is read by the same subroutine, the difference is in the computation of face geometry, see read_mesh_native.
     call read_mesh_native
 
   elseif(mesh_format == 'foamMesh') then
 
+    nomax = nomax_floor ! the OpenFOAM reader does not scan the faces file
     call read_mesh_openfoam
 
   else
       write ( *, '(a)' ) ' '
       write ( *, '(a)' ) '  Fatal error!'
       write ( *, '(a)' ) '  Please specify mesh format type in the input file!'
-      write ( *, '(a)' ) "  Supported options are 'nativeMesh' and 'foamMesh'"
+      write ( *, '(a)' ) "  Supported options are 'nativeMesh', 'myehurMesh' and 'foamMesh'"
       stop
   end if
 
@@ -142,6 +151,15 @@ subroutine read_mesh_native
 !    For the purposes of Finite Volume Computation, as it is implemented in freeCappuccino, the cell
 !    connectivity is not necessary.
 !
+!    Face geometry: by default every face is split into triangles sharing the FIRST node of the face, which is exact
+!    for planar faces.  For mesh_format = 'myehurMesh' the faces are polygons with many, generally non-planar vertices
+!    (median-dual polyhedra), and the result of the first-node fan depends on which node is first: for thin cells of
+!    the wall layer (thickness much smaller than the sagitta of the face) it gives wrong volumes (even negative ones) and
+!    cell centers.  In that case every face with more than three nodes is split into triangles that share the
+!    vertex-average point of the face and two consecutive vertices, so the result does not depend on node numbering.
+!    The maximum number of nodes in a face, nomax, is determined by scanning the 'faces' file before the node array is
+!    allocated.
+!
 !  Date:
 !    26/11/2015; Jan-2019; Dec-2019.
 !
@@ -172,6 +190,12 @@ subroutine read_mesh_native
 
   ! Array for temporary storage of doubles
   real(dp), dimension(:), allocatable :: r8tmp
+
+  ! For the face-geometry loop
+  logical :: avgfan                       ! true if faces are split around the vertex-average point
+  integer :: nn,ntri,itri,ivA,ivB,iscan
+  real(dp) :: ax,ay,az, bx,by,bz, ex,ey,ez ! vertices of a triangle
+  real(dp) :: oneOverNn
  
 
 !******************************************************************************
@@ -344,12 +368,12 @@ subroutine read_mesh_native
   allocate ( z(numNodes) )
 
   ! Coordinates of cell centers
-  allocate ( xc(numCells) )
-  allocate ( yc(numCells) )
-  allocate ( zc(numCells) )
+  allocate ( xc(numTotal) )
+  allocate ( yc(numTotal) )
+  allocate ( zc(numTotal) )
 
   ! Cell volumes
-  allocate ( vol(numCells) )
+  allocate ( vol(numTotal) )   ! numTotal: halo slots hold volumes of the neighbour cells across process boundaries
 
   ! Face area vector components
   allocate ( arx(numFaces) )
@@ -362,7 +386,7 @@ subroutine read_mesh_native
   allocate ( zf(numFaces) )
 
   ! Interpolation factor for inner faces
-  allocate ( facint(numInnerFaces) ) 
+  allocate ( facint(numFaces) ) 
 
   ! Indices of owner cell (inner+boundary faces) and indices of neighbours for every inner cell-face.
   allocate ( owner(numFaces) )
@@ -382,7 +406,7 @@ subroutine read_mesh_native
   ! allocate ( dnw(numBoundaryFaces) )      
   ! allocate ( srdw(numBoundaryFaces) )     
 
-  allocate( Df(numInnerFaces) )
+  allocate( Df(numFaces) )
   
 !******************************************************************************
 ! > Read and process Mesh files 
@@ -411,7 +435,22 @@ subroutine read_mesh_native
 
   ! Allocate tmp array of number of nodes for each face - nnodes, and node array
   allocate( nnodes(numFaces) )
-  allocate( node(nomax,numFaces) ) ! We should put nomax instead of 4, because like this there can be max 4 nodes on a face.
+
+  ! Find nomax, the largest number of nodes in a face: the first integer in every line of the faces file.
+  nomax = 4
+  do iface=1,numFaces
+    read( faces_file, * ) iscan
+    nomax = max( nomax, iscan )
+  enddo
+  rewind( faces_file )
+  nomax = max( nomax, nomax_floor ) ! see the comment at nomax_floor
+  write ( *, '(a,i0)' ) '  Max. number of nodes in a face, nomax = ', nomax
+  write ( *, '(a)' ) ' '
+
+  allocate( node(nomax,numFaces) )
+
+  avgfan = ( mesh_format == 'myehurMesh' )
+  if ( avgfan ) write ( *, '(a)' ) '  Face geometry: triangles around the vertex-average point (mesh_format = myehurMesh).'
 
   do iface=1,numFaces
     read( faces_file, * ) nnodes(iface),(node(k,iface), k=1,nnodes(iface) )
@@ -423,9 +462,15 @@ subroutine read_mesh_native
 
   ! The face areas, face centres, cell volumes and cell centres below are accumulated: start from zero (allocate does not
   ! initialise; with non-zeroed heap memory the geometry was NaN at the first iteration for some mesh sizes).
-  arx = 0.0_dp; ary = 0.0_dp; arz = 0.0_dp
-  xf = 0.0_dp;  yf = 0.0_dp;  zf = 0.0_dp
-  xc = 0.0_dp;  yc = 0.0_dp;  zc = 0.0_dp
+  arx = 0.0_dp
+  ary = 0.0_dp
+  arz = 0.0_dp
+  xf = 0.0_dp 
+  yf = 0.0_dp  
+  zf = 0.0_dp
+  xc = 0.0_dp 
+  yc = 0.0_dp 
+  zc = 0.0_dp
   vol = 0.0_dp
 
 
@@ -439,19 +484,47 @@ subroutine read_mesh_native
     ! Initialize total area of polygon.
     areasum = 0.0_dp
 
-    ! We decompose a polygon to a series of triangles, all having first node in common.
-    do i=1, nnodes(iface)-2 
+    nn = nnodes(iface)
 
-      ! Vectors to vertices
-      ! 2-1
-      px = x( node(i+1,iface) )-x( node(1,iface) )
-      py = y( node(i+1,iface) )-y( node(1,iface) )
-      pz = z( node(i+1,iface) )-z( node(1,iface) )
-      ! 3-1
-      qx = x( node(i+2,iface) )-x( node(1,iface) )
-      qy = y( node(i+2,iface) )-y( node(1,iface) )
-      qz = z( node(i+2,iface) )-z( node(1,iface) )
+    if ( avgfan .and. nn > 3 ) then
+      ! Triangles (vertex-average point, node i, node i+1), i=1..nn
+      ntri = nn
+      ax = 0.0_dp; ay = 0.0_dp; az = 0.0_dp
+      do i=1,nn
+        ax = ax + x( node(i,iface) )
+        ay = ay + y( node(i,iface) )
+        az = az + z( node(i,iface) )
+      enddo
+      oneOverNn = 1.0_dp / dble(nn)
+      ax = ax*oneOverNn
+      ay = ay*oneOverNn
+      az = az*oneOverNn
+    else
+      ! We decompose a polygon to a series of triangles, all having first node in common.
+      ntri = nn - 2
+    endif
 
+    do itri=1, ntri
+
+      if ( avgfan .and. nn > 3 ) then
+        ivA = itri
+        ivB = itri + 1
+        if ( ivB > nn ) ivB = 1
+        bx = x( node(ivA,iface) );  by = y( node(ivA,iface) );  bz = z( node(ivA,iface) )
+        ex = x( node(ivB,iface) );  ey = y( node(ivB,iface) );  ez = z( node(ivB,iface) )
+      else
+        ax = x( node(1,iface) );  ay = y( node(1,iface) );  az = z( node(1,iface) )
+        bx = x( node(itri+1,iface) );  by = y( node(itri+1,iface) );  bz = z( node(itri+1,iface) )
+        ex = x( node(itri+2,iface) );  ey = y( node(itri+2,iface) );  ez = z( node(itri+2,iface) )
+      endif
+
+      ! Vectors to vertices: b-a and e-a
+      px = bx - ax  
+      py = by - ay 
+      pz = bz - az
+      qx = ex - ax  
+      qy = ey - ay  
+      qz = ez - az
 
       call triangle_area_vector( px,py,pz, qx,qy,qz, nx,ny,nz )
 
@@ -464,9 +537,9 @@ subroutine read_mesh_native
       arz(iface) = arz(iface) + nz
 
       ! Face center for a triangle
-      cx = third*( x( node(i+2,iface) ) + x( node(i+1,iface) ) + x( node(1,iface) ) )
-      cy = third*( y( node(i+2,iface) ) + y( node(i+1,iface) ) + y( node(1,iface) ) )
-      cz = third*( z( node(i+2,iface) ) + z( node(i+1,iface) ) + z( node(1,iface) ) ) 
+      cx = third*( ex + bx + ax )
+      cy = third*( ey + by + ay )
+      cz = third*( ez + bz + az )
 
       !
       ! > Cell-face centroid components - accumulation stage
@@ -1236,12 +1309,12 @@ subroutine read_mesh_openfoam
   allocate ( z(numNodes) )
 
   ! Coordinates of cell centers
-  allocate ( xc(numCells) )
-  allocate ( yc(numCells) )
-  allocate ( zc(numCells) )
+  allocate ( xc(numTotal) )
+  allocate ( yc(numTotal) )
+  allocate ( zc(numTotal) )
 
   ! Cell volumes
-  allocate ( vol(numCells) )
+  allocate ( vol(numTotal) )   ! numTotal: halo slots hold volumes of the neighbour cells across process boundaries
 
   ! Face area vector components
   allocate ( arx(numFaces) )
@@ -1254,7 +1327,7 @@ subroutine read_mesh_openfoam
   allocate ( zf(numFaces) )
 
   ! Interpolation factor for inner faces
-  allocate ( facint(numInnerFaces) ) 
+  allocate ( facint(numFaces) ) 
 
   ! Indices of owner cell (inner+boundary faces) and indices of neighbours for every inner cell-face.
   allocate ( owner(numFaces) )
@@ -1274,7 +1347,7 @@ subroutine read_mesh_openfoam
   ! allocate ( dnw(numBoundaryFaces) )      
   ! allocate ( srdw(numBoundaryFaces) )     
 
-  allocate( Df(numInnerFaces) )                           
+  allocate( Df(numFaces) )                           
 
 
 !******************************************************************************

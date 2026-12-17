@@ -38,6 +38,7 @@ module monitors
   use geometry
   use variables
   use utils, only: get_unit
+  use mpi_module, only: parallel, myid, nproc, case_dir, par_sum, par_min, gather_root, faceGlobal, numFacesGlobal, abort_run
 
   implicit none
 
@@ -45,13 +46,21 @@ module monitors
   character( len = 30 ), dimension(:), allocatable :: monitored_value
   character( len = 30 ), dimension(:), allocatable :: monitored_location
 
+  ! Probes (monitors entry 'probes <file>'): points with the cells which contain them, history in probes.dat
+  integer :: nprobe = 0
+  integer, dimension(:), allocatable :: probe_cell         ! local cell of a probe, 0 if it is in another process
+  real(dp), dimension(:,:), allocatable :: probe_xyz
+  integer :: probe_unit = -1
+  character(len=30) :: probe_file = ' '
+  logical :: probes_ready = .false.
+
   ! Directions to project lift and drag force
   ! real(dp), dimension(3) :: liftDir = (/ 0, 1, 0 /) 
   ! real(dp), dimension(3) :: dragDir = (/ 1, 0, 0 /)
 
   private
 
-  public :: define_monitors, log_monitored_values
+  public :: define_monitors, log_monitored_values, numMonVals
 
 contains
 
@@ -90,13 +99,13 @@ subroutine define_monitors
   logical :: file_exists
 
   ! Check if there is monitors file 
-  inquire(FILE='monitors', EXIST=file_exists)
+  inquire(FILE=trim(case_dir)//'monitors', EXIST=file_exists)
 
   if (file_exists) then
 
     call get_unit( dfile )
 
-    open( unit = dfile, file='monitors' )
+    open( unit = dfile, file=trim(case_dir)//'monitors' )
     rewind dfile
 
     read(dfile,*) numMonVals
@@ -109,7 +118,124 @@ subroutine define_monitors
 
     close( dfile )
 
+    do i=1,numMonVals
+      if( monitored_value(i) == 'probes' ) probe_file = monitored_location(i)
+    enddo
+
   endif
+
+end subroutine
+
+
+subroutine define_probes( fname )
+!
+!  Reads the coordinates of the probes (x y z per line, # starts a comment) from the file fname (in the case directory) and finds
+!  for every probe the cell with the nearest centre. In a parallel run the process with the nearest cell centre keeps the probe.
+!
+  implicit none
+  character(len=*), intent(in) :: fname
+  integer :: iu, ios, n, k, inp, ic, owner_rank
+  real(dp) :: xx(3), d2, dmin, dloc
+  character(len=256) :: line
+  logical :: ex
+  real(dp), dimension(:,:), allocatable :: tmp
+
+  inquire( file=trim(case_dir)//trim(fname), exist=ex )
+  if( .not. ex ) call abort_run( 'probes file '//trim(fname)//' not found' )
+
+  allocate( tmp(3,1000) )
+  n = 0
+  call get_unit( iu )
+  open( unit=iu, file=trim(case_dir)//trim(fname), status='old' )
+  do
+    read( iu, '(a)', iostat=ios ) line
+    if( ios /= 0 ) exit
+    line = adjustl(line)
+    if( len_trim(line) == 0 .or. line(1:1) == '#' ) cycle
+    read( line, *, iostat=ios ) xx
+    if( ios /= 0 ) cycle
+    if( n == 1000 ) exit
+    n = n + 1
+    tmp(:,n) = xx
+  enddo
+  close( iu )
+
+  nprobe = n
+  allocate( probe_xyz(3,nprobe), probe_cell(nprobe) )
+  probe_xyz = tmp(:,1:nprobe)
+  deallocate( tmp )
+
+  do k=1,nprobe
+    dloc = huge(1.0_dp)
+    ic = 0
+    do inp=1,numCells
+      d2 = (xc(inp)-probe_xyz(1,k))**2 + (yc(inp)-probe_xyz(2,k))**2 + (zc(inp)-probe_xyz(3,k))**2
+      if( d2 < dloc ) then
+        dloc = d2
+        ic = inp
+      endif
+    enddo
+    dmin = par_min( dloc )
+    owner_rank = nproc
+    if( dloc == dmin ) owner_rank = myid
+    owner_rank = int( par_min( real(owner_rank,dp) ) )
+    probe_cell(k) = 0
+    if( owner_rank == myid ) probe_cell(k) = ic
+  enddo
+
+  if( myid == 0 ) then
+    call get_unit( probe_unit )
+    open( unit=probe_unit, file=trim(case_dir)//'probes.dat', status='replace' )
+    write(probe_unit,'(a)') '# time, then u v w p (te) of every probe; probes at:'
+    do k=1,nprobe
+      write(probe_unit,'(a,i0,3es14.6)') '#  probe ', k, probe_xyz(:,k)
+    enddo
+  endif
+
+end subroutine
+
+
+subroutine log_probes
+!
+!  One line of probes.dat: time and the values (u, v, w, p and the turbulence kinetic energy if there is a turbulence model)
+!  of the cells of the probes.
+!
+  implicit none
+  integer :: k, nv, m
+  real(dp), dimension(:), allocatable :: vals
+
+  ! The mesh is not read when the monitors are defined: the probes are located at the first call
+  if( .not. probes_ready ) then
+    call define_probes( probe_file )
+    probes_ready = .true.
+  endif
+
+  if( nprobe == 0 ) return
+
+  nv = 4
+  if( lturb ) nv = 5
+  allocate( vals(nv*nprobe) )
+  vals = 0.0_dp
+
+  do k=1,nprobe
+    if( probe_cell(k) > 0 ) then
+      m = nv*(k-1)
+      vals(m+1) = u(probe_cell(k))
+      vals(m+2) = v(probe_cell(k))
+      vals(m+3) = w(probe_cell(k))
+      vals(m+4) = p(probe_cell(k))
+      if( lturb ) vals(m+5) = te(probe_cell(k))
+    endif
+  enddo
+
+  vals = par_sum( vals )
+
+  if( myid == 0 ) then
+    write(probe_unit,'(*(es14.6))') time, vals
+    flush( probe_unit )
+  endif
+
+  deallocate( vals )
 
 end subroutine
 
@@ -153,6 +279,9 @@ subroutine log_monitored_values
 
       case( 'surf_avg_shear' )
         call surf_avg_shear( monitored_location(i) )
+
+      case( 'probes' )
+        call log_probes
 
       case( 'mean_ke_diss')
         call mean_ke_dissipation
@@ -264,7 +393,10 @@ subroutine surf_avg_shear( boundary_name )
 
   enddo
 
-  write(*,'(3a,es15.7)') '  Shear at ', trim( boundary_name ) ,' =', sumss / sumsf
+  sumss = par_sum( sumss )
+  sumsf = par_sum( sumsf )
+
+  if( myid == 0 .and. sumsf > 0.0_dp ) write(*,'(3a,es15.7)') '  Shear at ', trim( boundary_name ) ,' =', sumss / sumsf
 
 end subroutine
 
@@ -339,11 +471,15 @@ subroutine wall_force( boundary_name )
 
   enddo
 
+  fpx = par_sum( fpx ); fpy = par_sum( fpy ); fvx = par_sum( fvx ); fvy = par_sum( fvy ); mz = par_sum( mz )
+
+  if( myid /= 0 ) return
+
   if ( .not. opened ) then
     iu = 0
     call get_unit( iu )
     unit_f = iu
-    open( unit = unit_f, file = 'wall_force_'//trim(boundary_name)//'.dat', position = 'append' )
+    open( unit = unit_f, file = trim(case_dir)//'wall_force_'//trim(boundary_name)//'.dat', position = 'append' )
     opened = .true.
   endif
 
@@ -364,9 +500,53 @@ subroutine wall_pressure( boundary_name )
   implicit none
 
   character (len = *), intent(in) :: boundary_name
-  integer :: ib, ib0, nf, iu
+  integer :: ib, ib0, nf, iu, i, ng, n1
   logical, save :: opened = .false.
   integer, save :: unit_p = -1
+  integer, dimension(:), allocatable :: gid
+  real(dp), dimension(:,:), allocatable :: val, gval
+
+  if ( parallel ) then
+
+    ! Every process contributes the faces of the boundary it has (in the global face numbering), process 0 writes the row
+    nf = 0
+    ib0 = 0
+    do ib=1,numBoundaries
+      if ( bcname(ib) == boundary_name ) then
+        nf = nfaces(ib)
+        ib0 = iBndValueStart(ib)
+        n1 = startFace(ib)
+      endif
+    enddo
+
+    allocate( gid(max(nf,1)), val(2,max(nf,1)), gval(2,numFacesGlobal) )
+    gval = 0.0_dp
+    do i=1,nf
+      gid(i) = faceGlobal( n1 + i )
+      val(1,i) = p(ib0+i)
+      val(2,i) = 1.0_dp
+    enddo
+    call gather_root( 2, nf, gid, val, numFacesGlobal, gval )
+
+    if ( myid == 0 ) then
+      ng = nint( sum( gval(2,:) ) )
+      if ( ng > 0 ) then
+        if ( .not. opened ) then
+          iu = 0
+          call get_unit( iu )
+          unit_p = iu
+          open( unit = unit_p, file = trim(case_dir)//'wall_pressure_'//trim(boundary_name)//'.dat', position = 'append' )
+          opened = .true.
+        endif
+        write(unit_p,'(*(es14.6))') time, pack( gval(1,:), gval(2,:) > 0.5_dp )
+        flush( unit_p )
+      endif
+    endif
+
+    deallocate( gid, val, gval )
+    return
+
+  endif
 
   do ib=1,numBoundaries
 

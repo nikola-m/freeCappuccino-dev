@@ -51,6 +51,7 @@ module implicit_bc_compressible
   use geometry
   use sparse_matrix, only: apu
   use variables
+  use mpi_module, only: abort_run, par_sum
   use energy_equation, only: gamma_of_T, compute_cp, speed_of_sound_sq
 
   implicit none
@@ -122,6 +123,7 @@ subroutine bc_setup
   character(len=24) :: kn
 
   nbf = numBoundaryFaces
+  if ( allocated(bckind) ) deallocate( bckind )     ! may have been allocated with default kinds by the coupled solver
   allocate( bckind(numBoundaries), bcmode(nbf), pbc0(numBoundaries), Tbc0(numBoundaries) )
   allocate( p_set(nbf), T_set(nbf), U_set(3,nbf), edir(3,nbf), mdot_face(nbf) )
   bckind = BCK_DEFAULT
@@ -135,7 +137,7 @@ subroutine bc_setup
   enddo
   if ( nentries > 0 .and. .not. compressible ) then
     write(*,'(a)') 'Fatal error: cplbc_name/cplbc_kind boundary conditions need compressible = T.'
-    stop
+    call abort_run( 'compressible boundary condition setup failed, see the message above' )
   endif
 
   do ik=1,maxbc
@@ -149,7 +151,7 @@ subroutine bc_setup
 
     if ( ib == 0 ) then
       write(*,'(a,a)') 'Fatal error: compressible boundary condition for a non-existing patch: ', trim(cplbc_name(ik))
-      stop
+      call abort_run( 'compressible boundary condition setup failed, see the message above' )
     endif
 
     kn = normalise_kind( cplbc_kind(ik) )
@@ -172,7 +174,7 @@ subroutine bc_setup
     case default
       write(*,'(a,a,a,a)') 'Fatal error: unknown compressible boundary condition kind ', trim(cplbc_kind(ik)), &
                            ' for patch ', trim(cplbc_name(ik))
-      stop
+      call abort_run( 'compressible boundary condition setup failed, see the message above' )
     end select
 
     ! Patch type check
@@ -180,12 +182,12 @@ subroutine bc_setup
     case ( BCK_COMP_INLET, BCK_MASSFLOW )
       if ( bctype(ib) /= 'inlet' ) then
         write(*,'(a,a,a)') 'Fatal error: patch ', trim(cplbc_name(ik)), ' must be of type inlet for this boundary condition.'
-        stop
+        call abort_run( 'compressible boundary condition setup failed, see the message above' )
       endif
     case default
       if ( bctype(ib) /= 'pressure' ) then
         write(*,'(a,a,a)') 'Fatal error: patch ', trim(cplbc_name(ik)), ' must be of type pressure for this boundary condition.'
-        stop
+        call abort_run( 'compressible boundary condition setup failed, see the message above' )
       endif
     end select
 
@@ -195,12 +197,12 @@ subroutine bc_setup
     if ( bckind(ib) == BCK_TOTAL_PRESSURE .or. bckind(ib) == BCK_STAGNATION ) then
       if ( pbc0(ib) <= 0.0_dp ) then
         write(*,'(a,a)') 'Fatal error: cplbc_p0 must be positive for patch ', trim(cplbc_name(ik))
-        stop
+        call abort_run( 'compressible boundary condition setup failed, see the message above' )
       endif
     endif
     if ( bckind(ib) == BCK_STAGNATION .and. Tbc0(ib) <= 0.0_dp ) then
       write(*,'(a,a)') 'Fatal error: cplbc_T0 must be positive for patch ', trim(cplbc_name(ik))
-      stop
+      call abort_run( 'compressible boundary condition setup failed, see the message above' )
     endif
 
     ! Area of the patch (mass flow distribution)
@@ -209,6 +211,7 @@ subroutine bc_setup
       iface = startFace(ib)+i
       area = area + sqrt( arx(iface)**2 + ary(iface)**2 + arz(iface)**2 )
     enddo
+    area = par_sum( area )          ! parallel run: the patch is split between the processes (empty on some of them)
     mdot_pt = cplbc_mdot(ik)
 
     dnorm = sqrt( cplbc_dirx(ik)**2 + cplbc_diry(ik)**2 + cplbc_dirz(ik)**2 )
@@ -235,7 +238,7 @@ subroutine bc_setup
         edir(1,ib2) = cplbc_dirx(ik)/dnorm; edir(2,ib2) = cplbc_diry(ik)/dnorm; edir(3,ib2) = cplbc_dirz(ik)/dnorm
         if ( edir(1,ib2)*nx + edir(2,ib2)*ny + edir(3,ib2)*nz >= -0.05_dp ) then
           write(*,'(a,a)') 'Fatal error: inflow direction is not directed into the domain on patch ', trim(cplbc_name(ik))
-          stop
+          call abort_run( 'compressible boundary condition setup failed, see the message above' )
         endif
       else
         edir(1,ib2) = -nx; edir(2,ib2) = -ny; edir(3,ib2) = -nz

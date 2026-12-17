@@ -26,6 +26,7 @@ module linear_solvers
   use types
   use parameters
   use geometry, only: numCells,numTotal
+  use mpi_module, only: halo_exchange, fine_halo, par_sum
   use sparse_matrix, only: nnz, ia, ja, a, diag
 
   implicit none
@@ -50,7 +51,7 @@ subroutine csrsolve(solver, fi, rhs, res0, itr_max, tol_abs, tol_rel, chvar)
 ! Parameters
 !
   character( len = *) :: solver                       ! Char string for linear solver name.
-  real(dp), dimension(numTotal), intent(inout) :: fi  ! On input-current field; on output-the solution vector
+  real(dp), dimension(numTotal), intent(inout) :: fi  ! On input-current field; on output-the solution vector (halo slots are used in a parallel run)
   real(dp), dimension(numCells), intent(in) :: rhs    ! The right hand side of the linear system
   real(dp), intent(out) :: res0                       ! Output - initial residual of the linear system in L1 norm 
   integer, intent(in) :: itr_max                      ! Maximum number of iterations
@@ -62,19 +63,19 @@ subroutine csrsolve(solver, fi, rhs, res0, itr_max, tol_abs, tol_rel, chvar)
 
   if( solver .eq. 'gauss-seidel') then
 
-    call GaussSeidel( numCells, nnz, ia, ja, a, diag, fi(1:numCells), rhs, res0, itr_max, tol_abs, tol_rel, chvar, ltest )
+    call GaussSeidel( numCells, nnz, ia, ja, a, diag, fi, rhs, res0, itr_max, tol_abs, tol_rel, chvar, ltest )
 
   elseif( solver .eq. 'dpcg' ) then
 
-    call dpcg( numCells, nnz, ia, ja, a, diag, fi(1:numCells), rhs, res0, itr_max, tol_abs, tol_rel, chvar, ltest )
+    call dpcg( numCells, nnz, ia, ja, a, diag, fi, rhs, res0, itr_max, tol_abs, tol_rel, chvar, ltest )
 
   elseif( solver .eq. 'iccg' ) then 
 
-    call iccg( numCells, nnz, ia, ja, a, diag, fi(1:numCells), rhs, res0, itr_max, tol_abs, tol_rel, chvar, ltest )
+    call iccg( numCells, nnz, ia, ja, a, diag, fi, rhs, res0, itr_max, tol_abs, tol_rel, chvar, ltest )
 
   elseif( solver .eq. 'bicgstab' ) then  
 
-    call bicgstab( numCells, nnz, ia, ja, a, diag, fi(1:numCells), rhs, res0, itr_max, tol_abs, tol_rel, chvar, ltest ) 
+    call bicgstab( numCells, nnz, ia, ja, a, diag, fi, rhs, res0, itr_max, tol_abs, tol_rel, chvar, ltest ) 
 
   elseif( solver .eq. 'pmgmres' ) then 
 
@@ -82,10 +83,13 @@ subroutine csrsolve(solver, fi, rhs, res0, itr_max, tol_abs, tol_rel, chvar)
     ! Here we have hardcoded the restart parameter - m in restarted GMRES algorithm - GMRES(m), to m=4. 
     ! Play with this number if you want, the greater like m=20, better the convergence, but much more memory is required.
 
-    call pmgmres_ilu( numCells, nnz, ia, ja, a, diag, fi(1:numCells), rhs, res0, itr_max, 4, tol_abs, tol_rel, chvar, ltest )
+    call pmgmres_ilu( numCells, nnz, ia, ja, a, diag, fi, rhs, res0, itr_max, 4, tol_abs, tol_rel, chvar, ltest )
 
 
   endif
+
+  ! Parallel run: the solved field is needed in the halo cells (neighbours across process boundaries) as well.
+  if ( fine_halo%n > 0 ) call halo_exchange( fine_halo, fi )
 
 
 end subroutine
@@ -114,7 +118,7 @@ subroutine GaussSeidel( n, nnz, ia, ja, a, diag, fi, rhs, resor, itr_max, tol_ab
   integer, dimension(nnz), intent(in) :: ja             ! Columns array
   real(dp), dimension(nnz), intent(in) :: a             ! Coefficient array
   integer, dimension(n), intent(in) :: diag             ! Position of diagonal elements in coeff. array
-  real(dp), dimension(n), intent(inout) :: fi           ! On input-current field; on output-the solution vector
+  real(dp), dimension(numTotal), intent(inout) :: fi   ! On input-current field; on output-the solution vector (n cells + halo slots)
   real(dp), dimension(n), intent(in) :: rhs             ! The right hand side of the linear system
   real(dp), intent(out) :: resor                        ! Output - initial residual of the linear system in L1 norm
   integer, intent(in) :: itr_max                        ! Maximum number of iterations
@@ -141,6 +145,9 @@ subroutine GaussSeidel( n, nnz, ia, ja, a, diag, fi, rhs, resor, itr_max, tol_ab
 
   do l=1,itr_max
 
+  ! Parallel run: halo values of the neighbouring processes (block Gauss-Seidel: they are updated once per sweep)
+  call halo_exchange( fine_halo, fi )
+
 !
 ! Calculate initial residual vector and update the solution right away
 !
@@ -155,7 +162,7 @@ subroutine GaussSeidel( n, nnz, ia, ja, a, diag, fi, rhs, resor, itr_max, tol_ab
 
 ! L1-norm of residual
   if(l.eq.1)  then
-    res0=sum( abs(res) )
+    res0=par_sum( sum( abs(res(1:n)) ) )
 
     if( res0.lt.tol_abs ) then
       write(*,'(3a,1PE10.3,a,1PE10.3,a)') '  Gauss-Seidel:  Solving for ',trim( chvar ), &
@@ -169,7 +176,7 @@ subroutine GaussSeidel( n, nnz, ia, ja, a, diag, fi, rhs, resor, itr_max, tol_ab
   if( verbose .and. l.eq.1 ) write(*,'(20x,a,1pe10.3)') 'res0 = ',res0  
 
   ! L1-norm of residual
-  resl = sum( abs(res) )
+  resl = par_sum( sum( abs(res(1:n)) ) )
 
   itr_used = itr_used + 1
   
@@ -177,7 +184,7 @@ subroutine GaussSeidel( n, nnz, ia, ja, a, diag, fi, rhs, resor, itr_max, tol_ab
 ! Check convergence
 !
   if (l.eq.1) then
-    factor = sum( abs( a(diag(1:n)) * fi(1:n) )) + small
+    factor = par_sum( sum( abs( a(diag(1:n)) * fi(1:n) ) ) ) + small
     ! Initial normalized residual - for convergence report
     resor = res0/factor
   endif
@@ -225,7 +232,7 @@ subroutine dpcg( n, nnz, ia, ja, a, diag, fi, rhs, resor, itr_max, tol_abs, tol_
   integer, dimension(nnz), intent(in) :: ja             ! Columns array
   real(dp), dimension(nnz), intent(in) :: a             ! Coefficient array
   integer, dimension(n), intent(in) :: diag             ! Position of diagonal elements in coeff. array
-  real(dp), dimension(n), intent(inout) :: fi           ! On input-current field; on output-the solution vector
+  real(dp), dimension(numTotal), intent(inout) :: fi   ! On input-current field; on output-the solution vector (n cells + halo slots)
   real(dp), dimension(n), intent(in) :: rhs             ! The right hand side of the linear system
   real(dp), intent(out) :: resor                        ! Output - initial residual of the linear system in L1 norm
   integer, intent(in) :: itr_max                        ! Maximum number of iterations
@@ -254,6 +261,7 @@ subroutine dpcg( n, nnz, ia, ja, a, diag, fi, rhs, resor, itr_max, tol_abs, tol_
 !
 ! Calculate initial residual vector and the norm
 !
+  call halo_exchange( fine_halo, fi )
   do i=1,n
     res(i) = rhs(i) 
     do k = ia(i),ia(i+1)-1
@@ -262,7 +270,7 @@ subroutine dpcg( n, nnz, ia, ja, a, diag, fi, rhs, resor, itr_max, tol_abs, tol_
   enddo
 
   ! L1-norm of the residual
-  res0=sum( abs(res) )
+  res0=par_sum( sum( abs(res(1:n)) ) )
   
     if(res0.lt.tol_abs) then
       write(*,'(3a,1PE10.3,a,1PE10.3,a)') '  PCG(Jacobi):  Solving for ',trim( chvar ), &
@@ -292,7 +300,7 @@ subroutine dpcg( n, nnz, ia, ja, a, diag, fi, rhs, resor, itr_max, tol_abs, tol_
   enddo
   
   ! Inner product
-  sk = sum( res*zk ) !..or  dot_product(res,zk)
+  sk = par_sum( sum( res(1:n)*zk(1:n) ) )
 
 !
 ! Calculate beta
@@ -302,11 +310,12 @@ subroutine dpcg( n, nnz, ia, ja, a, diag, fi, rhs, resor, itr_max, tol_abs, tol_
 !
 ! Calculate new search vector pk
 !
-  pk = zk + bet*pk
+  pk(1:n) = zk(1:n) + bet*pk(1:n)
 
 !
 ! Calculate scalar product (pk.a pk) and alpha (overwrite zk)
 !
+  call halo_exchange( fine_halo, pk )
   do i=1,n
     zk(i) = 0.0_dp 
     do k = ia(i),ia(i+1)-1
@@ -315,18 +324,18 @@ subroutine dpcg( n, nnz, ia, ja, a, diag, fi, rhs, resor, itr_max, tol_abs, tol_
   enddo
 
   ! Inner product
-  pkapk=sum( pk*zk )
+  pkapk = par_sum( sum( pk(1:n)*zk(1:n) ) )
 
   alf=sk/pkapk
 
   ! Update solution vector
-  fi(1:n) = fi(1:n) + alf*pk
+  fi(1:n) = fi(1:n) + alf*pk(1:n)
 
   ! Update residual vector
-  res = res - alf*zk
+  res(1:n) = res(1:n) - alf*zk(1:n)
 
   ! L1-norm of residual - current value
-  resl = sum( abs( res ) )
+  resl = par_sum( sum( abs( res(1:n) ) ) )
 
   s0=sk
 
@@ -336,7 +345,7 @@ subroutine dpcg( n, nnz, ia, ja, a, diag, fi, rhs, resor, itr_max, tol_abs, tol_
 ! Check convergence
 !
   if (l.eq.1) then
-    factor = sum( abs( a(diag(1:n)) * fi(1:n) )) + small
+    factor = par_sum( sum( abs( a(diag(1:n)) * fi(1:n) ) ) ) + small
     ! Initial normalized residual - for convergence report
     resor = res0/factor
   endif
@@ -384,7 +393,7 @@ subroutine iccg( n, nnz, ia, ja, a, diag, fi, rhs, resor, itr_max, tol_abs, tol_
   integer, dimension(nnz), intent(in) :: ja             ! Columns array
   real(dp), dimension(nnz), intent(in) :: a             ! Coefficient array
   integer, dimension(n), intent(in) :: diag             ! Position of diagonal elements in coeff. array
-  real(dp), dimension(n), intent(inout) :: fi           ! On input-current field; on output-the solution vector
+  real(dp), dimension(numTotal), intent(inout) :: fi   ! On input-current field; on output-the solution vector (n cells + halo slots)
   real(dp), dimension(n), intent(in) :: rhs             ! The right hand side of the linear system
   real(dp), intent(out) :: resor                        ! Output - initial residual of the linear system in L1 norm
   integer, intent(in) :: itr_max                        ! Maximum number of iterations
@@ -416,6 +425,7 @@ subroutine iccg( n, nnz, ia, ja, a, diag, fi, rhs, resor, itr_max, tol_abs, tol_
 ! Calculate initial residual vector and the norm
 !
 
+  call halo_exchange( fine_halo, fi )
   do i=1,n
     res(i) = rhs(i) 
     do k = ia(i),ia(i+1)-1
@@ -424,7 +434,7 @@ subroutine iccg( n, nnz, ia, ja, a, diag, fi, rhs, resor, itr_max, tol_abs, tol_
   enddo
 
   ! L^1-norm of residual
-  res0=sum( abs(res) )
+  res0=par_sum( sum( abs(res(1:n)) ) )
 
     ! Initially converged solution
     if( res0.lt.tol_abs ) then
@@ -466,19 +476,20 @@ subroutine iccg( n, nnz, ia, ja, a, diag, fi, rhs, resor, itr_max, tol_abs, tol_
     zk(i) = zk(i)*d(i)
   enddo
 
-  zk = zk/(d+small)     
+  zk(1:n) = zk(1:n)/(d+small)     
 !
 ! Backward substitution
 !
   do i=n,1,-1
     do k = diag(i)+1, ia(i+1)-1
+      if ( ja(k) > n ) exit                    ! halo columns (last in the row) are not part of the preconditioner
       zk(i) = zk(i) - a( k ) * zk( ja( k ))
     end do
     zk(i) = zk(i)*d(i)
   enddo
   
   ! Inner product
-  sk = sum(res*zk) !..or  dot_product(res,zk)
+  sk = par_sum( sum( res(1:n)*zk(1:n) ) )
 
 !
 ! Calculate beta
@@ -488,11 +499,12 @@ subroutine iccg( n, nnz, ia, ja, a, diag, fi, rhs, resor, itr_max, tol_abs, tol_
 !
 ! Calculate new search vector pk
 !
-  pk = zk + bet*pk
+  pk(1:n) = zk(1:n) + bet*pk(1:n)
 
 !
 ! Calculate scalar product (pk.a pk) and alpha (overwrite zk)
 !
+  call halo_exchange( fine_halo, pk )
   do i=1,n
     zk(i) = 0.0_dp 
     do k = ia(i),ia(i+1)-1
@@ -501,18 +513,18 @@ subroutine iccg( n, nnz, ia, ja, a, diag, fi, rhs, resor, itr_max, tol_abs, tol_
   enddo
 
   ! Inner product
-  pkapk=sum(pk*zk)
+  pkapk = par_sum( sum( pk(1:n)*zk(1:n) ) )
 
   alf=sk/pkapk
 
   ! Update solution vector
-  fi(1:n) = fi(1:n) + alf*pk
+  fi(1:n) = fi(1:n) + alf*pk(1:n)
 
   ! Update residual vector
-  res = res - alf*zk
+  res(1:n) = res(1:n) - alf*zk(1:n)
 
   ! L1-norm of residual
-  resl = sum( abs(res) )
+  resl = par_sum( sum( abs(res(1:n)) ) )
 
   s0=sk
 
@@ -523,7 +535,7 @@ subroutine iccg( n, nnz, ia, ja, a, diag, fi, rhs, resor, itr_max, tol_abs, tol_
 !
 
   if (l.eq.1) then
-    factor = sum( abs( a(diag(1:n)) * fi(1:n) )) + small
+    factor = par_sum( sum( abs( a(diag(1:n)) * fi(1:n) ) ) ) + small
     ! Initial normalized residual - for convergence report
     resor = res0/factor
   endif
@@ -569,7 +581,7 @@ subroutine bicgstab( n, nnz, ia, ja, a, diag, fi, rhs, resor, itr_max, tol_abs, 
   integer, dimension(nnz), intent(in) :: ja             ! Columns array
   real(dp), dimension(nnz), intent(in) :: a             ! Coefficient array
   integer, dimension(n), intent(in) :: diag             ! Position of diagonal elements in coeff. array
-  real(dp), dimension(n), intent(inout) :: fi           ! On input-current field; on output-the solution vector
+  real(dp), dimension(numTotal), intent(inout) :: fi   ! On input-current field; on output-the solution vector (n cells + halo slots)
   real(dp), dimension(n), intent(in) :: rhs             ! The right hand side of the linear system
   real(dp), intent(out) :: resor                        ! Output - initial residual of the linear system in L1 norm
   integer, intent(in) :: itr_max                        ! Maximum number of iterations
@@ -592,6 +604,7 @@ subroutine bicgstab( n, nnz, ia, ja, a, diag, fi, rhs, resor, itr_max, tol_abs, 
 ! Calculate initial residual vector and the norm
 !
 
+  call halo_exchange( fine_halo, fi )
   do i=1,n
     res(i) = rhs(i) 
     do k = ia(i),ia(i+1)-1
@@ -600,7 +613,7 @@ subroutine bicgstab( n, nnz, ia, ja, a, diag, fi, rhs, resor, itr_max, tol_abs, 
   enddo
 
   ! L1-norm of residual
-  res0=sum(abs(res))
+  res0=par_sum( sum( abs(res(1:n)) ) )
 
     if(res0.lt.tol_abs) then
       write(*,'(3a,1PE10.3,a,1PE10.3,a)') '  BiCGStab(ILU(0)):  Solving for ',trim(chvar), &
@@ -630,7 +643,7 @@ subroutine bicgstab( n, nnz, ia, ja, a, diag, fi, rhs, resor, itr_max, tol_abs, 
 !
 ! Initialize working arrays and constants
 !
-  reso  = res    
+  reso(1:n)  = res(1:n)    
   pk = 0.0_dp
   uk = 0.0_dp
   zk = 0.0_dp
@@ -652,14 +665,14 @@ subroutine bicgstab( n, nnz, ia, ja, a, diag, fi, rhs, resor, itr_max, tol_abs, 
 !
 ! Calculate beta and omega
 !
-  bet = sum(res*reso)
+  bet = par_sum( sum( res(1:n)*reso(1:n) ) )
   om = bet*gam/(alf*beto+small)
   beto = bet
 
 !
 ! Calculate pk
 !
-  pk = res + om*(pk -alf*uk)
+  pk(1:n) = res(1:n) + om*(pk(1:n) -alf*uk(1:n))
 
 
 !
@@ -673,7 +686,7 @@ subroutine bicgstab( n, nnz, ia, ja, a, diag, fi, rhs, resor, itr_max, tol_abs, 
     zk(i) = zk(i)*d(i)
   enddo
 
-  zk = zk/(d+small)
+  zk(1:n) = zk(1:n)/(d+small)
 
 
 !
@@ -681,6 +694,7 @@ subroutine bicgstab( n, nnz, ia, ja, a, diag, fi, rhs, resor, itr_max, tol_abs, 
 !
   do i=n,1,-1
     do k = diag(i)+1, ia(i+1)-1
+      if ( ja(k) > n ) exit                    ! halo columns (last in the row) are not part of the preconditioner
       zk(i) = zk(i) - a( k ) * zk( ja( k ))
     end do
     zk(i) = zk(i)*d(i)
@@ -690,6 +704,7 @@ subroutine bicgstab( n, nnz, ia, ja, a, diag, fi, rhs, resor, itr_max, tol_abs, 
 !
 ! Matvec 1: Uk = A*pk
 !
+  call halo_exchange( fine_halo, zk )
   do i=1,n
     uk(i) = 0.0_dp
     do k = ia(i),ia(i+1)-1
@@ -701,15 +716,15 @@ subroutine bicgstab( n, nnz, ia, ja, a, diag, fi, rhs, resor, itr_max, tol_abs, 
 !
 ! Calculate scalar product uk*reso, and gamma
 !
-  ukreso = sum(uk*reso)
+  ukreso = par_sum( sum( uk(1:n)*reso(1:n) ) )
   gam = bet/ukreso
 
 
 !
 ! Update 'fi' and calculate 'w' (overwrite 'res; - it is res-update)
 !
-  fi(1:n) = fi(1:n) + gam*zk
-  res     = res     - gam*uk   ! <- W
+  fi(1:n) = fi(1:n) + gam*zk(1:n)
+  res(1:n) = res(1:n) - gam*uk(1:n)   ! <- W
 
 
 !
@@ -723,13 +738,14 @@ subroutine bicgstab( n, nnz, ia, ja, a, diag, fi, rhs, resor, itr_max, tol_abs, 
     zk(i) = zk(i)*d(i)
   enddo
 
-  zk = zk/(d+small)
+  zk(1:n) = zk(1:n)/(d+small)
 
 !
 ! Backward substitution
 !
   do i=n,1,-1
     do k = diag(i)+1, ia(i+1)-1
+      if ( ja(k) > n ) exit
       zk(i) = zk(i) - a( k ) * zk( ja( k ) )
     end do
     zk(i) = zk(i)*d(i)
@@ -738,6 +754,7 @@ subroutine bicgstab( n, nnz, ia, ja, a, diag, fi, rhs, resor, itr_max, tol_abs, 
 !
 ! Matvec 2: v = A*y (vk = A*zk); vk = csrMatVec(a,zk)
 !
+  call halo_exchange( fine_halo, zk )
   do i=1,n
     vk(i) = 0.0_dp
     do k = ia(i),ia(i+1)-1
@@ -748,16 +765,16 @@ subroutine bicgstab( n, nnz, ia, ja, a, diag, fi, rhs, resor, itr_max, tol_abs, 
 !
 ! Calculate alpha (alf)
 !
-  alf = sum(vk*res) / (sum(vk*vk)+small)
+  alf = par_sum( sum(vk(1:n)*res(1:n)) ) / ( par_sum( sum(vk(1:n)*vk(1:n)) ) + small )
 
   ! Update solution vector
-  fi(1:n) = fi(1:n) + alf*zk
+  fi(1:n) = fi(1:n) + alf*zk(1:n)
 
   ! Update residual vector
-  res = res - alf*vk
+  res(1:n) = res(1:n) - alf*vk(1:n)
 
   ! L1-norm of residual
-  resl = sum(abs(res))
+  resl = par_sum( sum( abs(res(1:n)) ) )
 
   itr_used = itr_used + 1
   
@@ -765,7 +782,7 @@ subroutine bicgstab( n, nnz, ia, ja, a, diag, fi, rhs, resor, itr_max, tol_abs, 
 ! Check convergence
 !
   if (l.eq.1) then
-    factor = sum( abs( a(diag(1:n)) * fi(1:n) )) + small
+    factor = par_sum( sum( abs( a(diag(1:n)) * fi(1:n) ) ) ) + small
     ! Initial normalized residual - for convergence report
     resor = res0/factor
   endif
@@ -965,13 +982,13 @@ subroutine pmgmres_ilu ( n, nz_num, ia, ja, a, ua, x, rhs, resor, itr_max, mr, &
 
     if ( itr == 1 ) then
 
-      resor = sum ( abs ( r ) )
+      resor = par_sum ( sum ( abs ( r ) ) )
 
       rho_tol = resor * tol_rel
 
     endif
 
-    rho = sqrt ( dot_product ( r, r ) )
+    rho = sqrt ( par_sum ( dot_product ( r, r ) ) )
 
     if ( verbose ) then
       write ( *, '(a,i4,a,g14.6)' ) '  ITR = ', itr, '  Residual = ', rho
@@ -994,22 +1011,22 @@ subroutine pmgmres_ilu ( n, nz_num, ia, ja, a, ua, x, rhs, resor, itr_max, mr, &
 
       call lus_cr ( n, nz_num, ia, ja, l, ua, v(1:n,k+1), v(1:n,k+1) )
 
-      av = sqrt ( dot_product ( v(1:n,k+1), v(1:n,k+1) ) )
+      av = sqrt ( par_sum ( dot_product ( v(1:n,k+1), v(1:n,k+1) ) ) )
 
       do j = 1, k
-        h(j,k) = dot_product ( v(1:n,k+1), v(1:n,j) )
+        h(j,k) = par_sum ( dot_product ( v(1:n,k+1), v(1:n,j) ) )
         v(1:n,k+1) = v(1:n,k+1) - v(1:n,j) * h(j,k)
       end do
 
-      h(k+1,k) = sqrt ( dot_product ( v(1:n,k+1), v(1:n,k+1) ) )
+      h(k+1,k) = sqrt ( par_sum ( dot_product ( v(1:n,k+1), v(1:n,k+1) ) ) )
 
       if ( ( av + delta * h(k+1,k)) == av ) then
         do j = 1, k
-          htmp = dot_product ( v(1:n,k+1), v(1:n,j) )
+          htmp = par_sum ( dot_product ( v(1:n,k+1), v(1:n,j) ) )
           h(j,k) = h(j,k) + htmp
           v(1:n,k+1) = v(1:n,k+1) - htmp * v(1:n,j)
         end do
-        h(k+1,k) = sqrt ( dot_product ( v(1:n,k+1), v(1:n,k+1) ) )
+        h(k+1,k) = sqrt ( par_sum ( dot_product ( v(1:n,k+1), v(1:n,k+1) ) ) )
       end if
 
       if ( h(k+1,k) /= 0.0D+00 ) then
@@ -1257,7 +1274,26 @@ subroutine ax_cr ( n, nz_num, ia, ja, a, x, w )
   real ( kind = 8 ) w(n)
   real ( kind = 8 ) x(n)
 
+  real ( kind = 8 ), allocatable :: xe(:)
+
   w(1:n) = 0.0D+00
+
+  if ( fine_halo%n > 0 ) then
+
+    ! Parallel run: the columns > n of the matrix are halo cells of the neighbouring processes.
+    allocate( xe(numTotal) )
+    xe = 0.0D+00
+    xe(1:n) = x(1:n)
+    call halo_exchange( fine_halo, xe )
+    do i = 1, n
+      k1 = ia(i)
+      k2 = ia(i+1) - 1
+      w(i) = w(i) + dot_product ( a(k1:k2), xe(ja(k1:k2)) )
+    end do
+    deallocate( xe )
+    return
+
+  endif
 
   do i = 1, n
     k1 = ia(i)
@@ -1342,6 +1378,7 @@ subroutine ilu_cr ( n, nz_num, ia, ja, a, ua, l )
     iw(1:n) = -1
 
     do k = ia(i), ia(i+1) - 1
+      if ( ja(k) > n ) exit                    ! halo columns (parallel run) are not part of the factorization
       iw(ja(k)) = k
     end do
 
@@ -1353,6 +1390,7 @@ subroutine ilu_cr ( n, nz_num, ia, ja, a, ua, l )
       tl = l(j) * l(ua(jrow))
       l(j) = tl
       do jj = ua(jrow) + 1, ia(jrow+1) - 1
+        if ( ja(jj) > n ) exit
         jw = iw(ja(jj))
         if ( jw /= -1 ) then
           l(jw) = l(jw) - tl * l(jj)
@@ -1468,6 +1506,7 @@ subroutine lus_cr ( n, nz_num, ia, ja, l, ua, r, z )
 !
   do i = n, 1, -1
     do j = ua(i) + 1, ia(i+1) - 1
+      if ( ja(j) > n ) exit
       w(i) = w(i) - l(j) * w(ja(j))
     end do
     w(i) = w(i) / l(ua(i))

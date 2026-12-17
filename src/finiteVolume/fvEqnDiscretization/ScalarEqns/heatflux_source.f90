@@ -9,8 +9,9 @@ subroutine heatflux_source
 !***********************************************************************
   use types, only: dp
   use parameters, only: viscos
-  use geometry, only: numInnerFaces,facint,arx,ary,arz,owner,neighbour
+  use geometry, only: numInnerFaces,facint,arx,ary,arz,owner,neighbour,numBoundaries,bctype,nfaces,startFace,iBndValueStart
   use sparse_matrix, only: su
+  use mpi_module, only: halo_exchange, fine_halo
   use variables, only: vis,den, dTdxi, utt,vtt,wtt
 
   implicit none
@@ -21,7 +22,7 @@ subroutine heatflux_source
 !
 !     Local variables
 !
-  integer :: i, ijp, ijn
+  integer :: i, ib, iface, ijp, ijn
   real(dp) :: term1i, term2i,term3i
   real(dp) :: fxp, fxn
   real(dp) :: prant,prtr
@@ -45,12 +46,21 @@ subroutine heatflux_source
 !     su(inp)=su(inp)- sum_over_faces(TERM_i*Sf_i)
 !-------------------------------------------------------
 
+! Parallel run: halo cell values of the fields used below
+if ( fine_halo%n > 0 ) then
+  call halo_exchange( fine_halo, utt )
+  call halo_exchange( fine_halo, vtt )
+  call halo_exchange( fine_halo, wtt )
+  call halo_exchange( fine_halo, den )
+  call halo_exchange( fine_halo, vis )
+endif
+
 do i=1,numInnerFaces
   ijp = owner(i)
   ijn = neighbour(i)
 
-  fxn = facint(ijp)
-  fxp = 1.0_dp-facint(ijp)
+  fxn = facint(i)
+  fxp = 1.0_dp-facint(i)
 
   ! Interpolate term1:
   term1i = (den(ijn)*utt(ijn)+dTdxi(1,ijn)*prtr*(vis(ijn)-viscos))*fxn+ &
@@ -67,6 +77,25 @@ do i=1,numInnerFaces
   su(ijp) = su(ijp) - ( term1i * arx(i) + term2i * ary(i) + term3i * arz(i) )
 
   su(ijn) = su(ijn) + ( term1i * arx(i) + term2i * ary(i) + term3i * arz(i) )
+enddo
+
+! Process faces (parallel run): only the owner cell gets the contribution
+do ib=1,numBoundaries
+  if ( bctype(ib) /= 'process' ) cycle
+  do i=1,nfaces(ib)
+    iface = startFace(ib) + i
+    ijp = owner(iface)
+    ijn = iBndValueStart(ib) + i
+    fxn = facint(iface)
+    fxp = 1.0_dp-fxn
+    term1i = (den(ijn)*utt(ijn)+dTdxi(1,ijn)*prtr*(vis(ijn)-viscos))*fxn+ &
+             (den(ijp)*utt(ijp)+dTdxi(1,ijp)*prtr*(vis(ijp)-viscos))*fxp
+    term2i = (den(ijn)*vtt(ijn)+dTdxi(2,ijn)*prtr*(vis(ijn)-viscos))*fxn+ &
+             (den(ijp)*vtt(ijp)+dTdxi(2,ijp)*prtr*(vis(ijp)-viscos))*fxp
+    term3i = (den(ijn)*wtt(ijn)+dTdxi(3,ijn)*prtr*(vis(ijn)-viscos))*fxn+ &
+             (den(ijp)*wtt(ijp)+dTdxi(3,ijp)*prtr*(vis(ijp)-viscos))*fxp
+    su(ijp) = su(ijp) - ( term1i * arx(iface) + term2i * ary(iface) + term3i * arz(iface) )
+  enddo
 enddo
 
 

@@ -48,7 +48,7 @@ subroutine facefluxsc(i, ijp, ijn, xf, yf, zf, arx, ary, arz, &
   real(dp), intent(in) :: gam           ! gamma - deferred correction coef
   character( len=30 ), intent(in) :: cScheme            ! Convection scheme - name
   real(dp), dimension(numTotal), intent(in) :: fi       ! Scalar field in question
-  real(dp), dimension(3,numCells), intent(in) :: dfidxi ! Gradient of the scalar field in question
+  real(dp), dimension(3,numTotal), intent(in) :: dfidxi ! Gradient of the scalar field in question
   real(dp), intent(in) :: dcoef                         ! Diffusion coefficient
   real(dp), intent(inout) :: cap, can, suadd            ! Matrix coefs and source term
 
@@ -161,7 +161,7 @@ subroutine facefluxsc_periodic(i, ijp, ijn, xf, yf, zf, arx, ary, arz, &
   real(dp), intent(in) :: fm
   real(dp), intent(in) :: gam 
   real(dp), dimension(numTotal), intent(in) :: Fi
-  real(dp), dimension(3,numCells), intent(in) :: dFidxi
+  real(dp), dimension(3,numTotal), intent(in) :: dFidxi
   real(dp), intent(in) :: dcoef
   real(dp), intent(inout) :: cap, can, suadd
 
@@ -369,7 +369,7 @@ subroutine facefluxscalar(i, ijp, ijn, xf, yf, zf, arx, ary, arz, &
   real(dp), intent(in) :: gam 
   character( len=30 ), intent(in) :: cScheme 
   real(dp), dimension(numTotal), intent(in) :: fi
-  real(dp), dimension(3,numCells), intent(in) :: dfidxi
+  real(dp), dimension(3,numTotal), intent(in) :: dfidxi
   real(dp), dimension(numCells), intent(in) :: diffcoef
   real(dp), intent(inout) :: cap, can, suadd
 

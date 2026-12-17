@@ -101,6 +101,7 @@ subroutine calcuvw_assemble(pressure_implicit)
   use phase_change, only: phaseChange, pc_Cd
   use porous_media, only: porous, por_update, por_momentum_sources
   use moving_mesh, only: vol_unsteady
+  use mpi_module, only: halo_exchange, fine_halo
   
   implicit none
 
@@ -140,6 +141,15 @@ subroutine calcuvw_assemble(pressure_implicit)
   spu = 0.0_dp
   spv = 0.0_dp
   sp  = 0.0_dp
+
+  ! Parallel run: values in halo cells (neighbours across process boundaries) of fields used in assembly.
+  if ( fine_halo%n > 0 ) then
+    call halo_exchange( fine_halo, u )
+    call halo_exchange( fine_halo, v )
+    call halo_exchange( fine_halo, w )
+    call halo_exchange( fine_halo, vis )
+    call halo_exchange( fine_halo, den )
+  endif
 
 
   if ( piso .and. bdf ) then
@@ -357,6 +367,33 @@ subroutine calcuvw_assemble(pressure_implicit)
 
   end do 
 
+  ! Process faces (parallel run): faces between this subdomain and its neighbours. They are treated as inner faces,
+  ! the neighbour cell is a halo cell stored in a boundary slot of the field arrays. Both processes compute the face
+  ! coefficients independently, each one fills only the matrix row of its own cell (a(kpro) is the element
+  ! in the row of the owner cell and in the column of the halo cell).
+  do ib=1,numBoundaries
+
+    if ( bctype(ib) /= 'process' ) cycle
+
+    do i=1,nfaces(ib)
+
+      iface = startFace(ib) + i
+      ijp = owner(iface)
+      ijn = iBndValueStart(ib) + i
+
+      call facefluxuvw( iface, ijp, ijn, xf(iface), yf(iface), zf(iface), arx(iface), ary(iface), arz(iface), &
+        flmass(iface), facint(iface), gdsU, cap, can, sup, svp, swp )
+
+      a( kpro(iface-numInnerFaces) ) = can
+
+      su(ijp) = su(ijp) + sup
+      sv(ijp) = sv(ijp) + svp
+      sw(ijp) = sw(ijp) + swp
+
+    end do
+
+  end do
+
   !
   ! Implement boundary conditions
   !
@@ -568,6 +605,7 @@ subroutine add_bulk_viscous_term
   use geometry
   use sparse_matrix
   use variables
+  use mpi_module, only: halo_exchange, fine_halo
 
   implicit none
 
@@ -575,8 +613,10 @@ subroutine add_bulk_viscous_term
   real(dp) :: lam, muf, divf, f
   real(dp), dimension(:), allocatable :: divU
 
-  allocate( divU(numCells) )
-  divU = dUdxi(1,1:numCells) + dVdxi(2,1:numCells) + dWdxi(3,1:numCells)
+  allocate( divU(numTotal) )
+  divU = 0.0_dp
+  divU(1:numCells) = dUdxi(1,1:numCells) + dVdxi(2,1:numCells) + dWdxi(3,1:numCells)
+  if ( fine_halo%n > 0 ) call halo_exchange( fine_halo, divU )
 
   ! Inner faces
   do i = 1,numInnerFaces
@@ -616,9 +656,26 @@ subroutine add_bulk_viscous_term
     enddo
   enddo
 
+  ! Process faces (parallel run): like inner faces, only the owner cell gets the contribution
+  do ib=1,numBoundaries
+    if ( bctype(ib) /= 'process' ) cycle
+    do i=1,nfaces(ib)
+      iface = startFace(ib) + i
+      ijp = owner(iface)
+      ijn = iBndValueStart(ib) + i
+      lam = facint(iface)
+      muf  = vis(ijp) + ( vis(ijn)-vis(ijp) )*lam
+      divf = divU(ijp) + ( divU(ijn)-divU(ijp) )*lam
+      f = -twothirds*muf*divf
+      su(ijp) = su(ijp) + f*arx(iface)
+      sv(ijp) = sv(ijp) + f*ary(iface)
+      sw(ijp) = sw(ijp) + f*arz(iface)
+    enddo
+  enddo
+
   ! Boundary faces
   do ib=1,numBoundaries
-    if ( bctype(ib) == 'empty' .or. bctype(ib) == 'periodic' ) cycle
+    if ( bctype(ib) == 'empty' .or. bctype(ib) == 'periodic' .or. bctype(ib) == 'process' ) cycle
     do i=1,nfaces(ib)
       iface = startFace(ib) + i
       ijp = owner(iface)
@@ -633,6 +690,38 @@ subroutine add_bulk_viscous_term
   deallocate( divU )
 
 end subroutine add_bulk_viscous_term
+
+
+
+subroutine cn_process_faces( sc, fo )
+!
+! Crank-Nicolson: explicit part of the convection-diffusion operator at the old time level on the process faces
+! (parallel run). The matrix coefficients a(kpro) are already halved, fo is the field at the old time level.
+!
+  use types
+  use geometry, only: numInnerFaces, numBoundaries, nfaces, startFace, bctype, owner, iBndValueStart, numTotal
+  use sparse_matrix, only: a, kpro
+  use mpi_module, only: halo_exchange, fine_halo
+  implicit none
+  real(dp), dimension(*), intent(inout) :: sc
+  real(dp), dimension(numTotal), intent(inout) :: fo
+  integer :: ib, i, iface, ijp, ijn
+
+  if ( fine_halo%n == 0 ) return
+
+  call halo_exchange( fine_halo, fo )
+
+  do ib=1,numBoundaries
+    if ( bctype(ib) /= 'process' ) cycle
+    do i=1,nfaces(ib)
+      iface = startFace(ib) + i
+      ijp = owner(iface)
+      ijn = iBndValueStart(ib) + i
+      sc(ijp) = sc(ijp) - a( kpro(iface-numInnerFaces) )*fo(ijn)
+    enddo
+  enddo
+
+end subroutine
 
 
 
@@ -685,6 +774,8 @@ subroutine calcuvw
         k = jcell_icell_csr_index(i)
         su(ijn) = su(ijn) - a(k)*uo(ijp)
     enddo
+
+    call cn_process_faces( su, uo )
 
     do ijp=1,numCells
         apotime = den(ijp)*vol(ijp)/timestep
@@ -745,6 +836,8 @@ subroutine calcuvw
         sv(ijn) = sv(ijn) - a(k)*vo(ijp)
     enddo
 
+    call cn_process_faces( sv, vo )
+
     do ijp=1,numCells
         apotime=den(ijp)*vol(ijp)/timestep
         sum_off_diagonal_terms = sum( a(ia(ijp) : ia(ijp+1)-1) ) - a(diag(ijp))
@@ -799,6 +892,8 @@ subroutine calcuvw
         k = jcell_icell_csr_index(i)
         sw(ijn) = sw(ijn) - a(k)*wo(ijp)
     enddo
+
+    call cn_process_faces( sw, wo )
 
     do ijp=1,numCells
         apotime = den(ijp)*vol(ijp)/timestep
@@ -1277,6 +1372,7 @@ subroutine updateVelocityAtBoundary
   use parameters
   use geometry
   use variables
+  use mpi_module, only: halo_exchange, fine_halo
 
   implicit none
 
@@ -1362,6 +1458,10 @@ subroutine updateVelocityAtBoundary
     enddo
 
   enddo
+
+  call halo_exchange(fine_halo, u)
+  call halo_exchange(fine_halo, v)
+  call halo_exchange(fine_halo, w)
 
 end subroutine
 

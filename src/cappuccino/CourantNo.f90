@@ -8,6 +8,7 @@ subroutine CourantNo
   use geometry, only: numCells, numInnerFaces, owner, neighbour, numBoundaries, bctype, nfaces, startFace, Vol
   use sparse_matrix, only: su
   use variables, only: flmass,den
+  use mpi_module, only: par_sum, par_max
 
   implicit none
 
@@ -35,7 +36,7 @@ subroutine CourantNo
   ! Boundary faces
   do ib=1,numBoundaries
 
-    if ( bctype(ib) == 'inlet' ) then
+    if ( bctype(ib) == 'inlet' .or. bctype(ib) == 'process' ) then
       ! Inlet boundaries (mass fluxes prescribed in routine 'bcin')
       do i=1,nfaces(ib)
         iface = startFace(ib) + i
@@ -69,6 +70,9 @@ subroutine CourantNo
 
   su = 0.0_dp
 
+  CoNum = par_max( CoNum )
+  meanCoNum = par_sum( meanCoNum )
+  TotalVol = par_sum( TotalVol )
   CoNum = 0.5*CoNum*timestep
   meanCoNum = 0.5*meanCoNum/TotalVol*timestep
 

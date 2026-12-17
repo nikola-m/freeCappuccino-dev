@@ -13,11 +13,15 @@ module wall_hemodynamics
 !    saved to the file 'wss_accum' together with the restart file, so averaging survives a restart.
 !    A region of interest (sphere, e.g. the aneurysm sac) gives separate statistics.
 !
+!    Parallel run: the time integrals are local to the process (wall faces of its subdomain, file wss_accum in processor<N>),
+!    the area statistics and the flow rates of the openings are reduced over all processes and written by process 0.
+!
   use types
   use parameters
   use geometry
   use variables, only: u, v, w, p, visw, flmass
   use utils, only: get_unit
+  use mpi_module, only: myid, par_sum, par_max
 
   implicit none
 
@@ -210,28 +214,45 @@ subroutine hemo_report
     enddo
   enddo
 
-  inquire( file='wall_hemodynamics.dat', exist=ex )
-  call get_unit( unit )
-  open( unit=unit, file='wall_hemodynamics.dat', position='append' )
-  if ( .not. ex ) write(unit,'(a)') '# step time region area[m2] WSSavg[Pa] WSSmax[Pa] lowWSSfrac '//&
-                                    'TAWSSavg[Pa] OSIavg OSImax lowTAWSSfrac t_accum[s]'
+  ! Parallel run: sums and maxima over all processes
+  do ir=1,2
+    s(1,ir) = par_sum( s(1,ir) )
+    s(2,ir) = par_sum( s(2,ir) )
+    s(3,ir) = par_max( s(3,ir) )
+    s(4,ir) = par_sum( s(4,ir) )
+    s(5,ir) = par_sum( s(5,ir) )
+    s(6,ir) = par_sum( s(6,ir) )
+    s(7,ir) = par_max( s(7,ir) )
+    s(8,ir) = par_sum( s(8,ir) )
+  enddo
+
+  if ( myid == 0 ) then
+    inquire( file='wall_hemodynamics.dat', exist=ex )
+    call get_unit( unit )
+    open( unit=unit, file='wall_hemodynamics.dat', position='append' )
+    if ( .not. ex ) write(unit,'(a)') '# step time region area[m2] WSSavg[Pa] WSSmax[Pa] lowWSSfrac '//&
+                                      'TAWSSavg[Pa] OSIavg OSImax lowTAWSSfrac t_accum[s]'
+  endif
   do ir=1,2
     if ( s(1,ir) <= 0.0_dp ) cycle
     s(2,ir) = s(2,ir)/s(1,ir); s(4:6,ir) = s(4:6,ir)/s(1,ir); s(8,ir) = s(8,ir)/s(1,ir)
+    if ( myid /= 0 ) cycle
     write(unit,'(i8,es14.6,1x,a,9es13.5)') itime, time, region(ir), s(1:8,ir), tacc
     write(6,'(3a,es10.3,a,es10.3,a,f6.3)') '  WSS (', trim(region(ir)), '): area average =', s(2,ir), &
                                            ' Pa, max =', s(3,ir), ' Pa, low-WSS area fraction =', s(4,ir)
     if ( tacc > 0.0_dp ) write(6,'(3a,es10.3,a,f7.4,a,f7.4)') '  TAWSS (', trim(region(ir)), '): area average =', &
                                            s(5,ir), ' Pa, OSI average =', s(6,ir), ', OSI max =', s(7,ir)
   enddo
-  close(unit)
+  if ( myid == 0 ) close(unit)
 
-  inquire( file='openings.dat', exist=ex )
-  call get_unit( unit )
-  open( unit=unit, file='openings.dat', position='append' )
-  if ( .not. ex ) write(unit,'(a)') '# step time patch Q_outward[m3/s] p_average[Pa]'
+  if ( myid == 0 ) then
+    inquire( file='openings.dat', exist=ex )
+    call get_unit( unit )
+    open( unit=unit, file='openings.dat', position='append' )
+    if ( .not. ex ) write(unit,'(a)') '# step time patch Q_outward[m3/s] p_average[Pa]'
+  endif
   do ib=1,numBoundaries
-    if ( bctype(ib) == 'wall' ) cycle
+    if ( bctype(ib) == 'wall' .or. bctype(ib) == 'process' ) cycle
     q = 0.0_dp; pm = 0.0_dp; area = 0.0_dp
     do i=1,nfaces(ib)
       iface = startFace(ib) + i
@@ -241,10 +262,12 @@ subroutine hemo_report
       pm = pm + a*p(owner(iface))
       area = area + a
     enddo
+    q = par_sum( q ); pm = par_sum( pm ); area = par_sum( area )   ! the patch can be split between processes
+    if ( myid /= 0 ) cycle
     write(unit,'(i8,es14.6,1x,a,2es15.6)') itime, time, trim(bcname(ib)), q, pm/area
     write(6,'(3a,es12.4,a,es12.4,a)') '  Opening ', trim(bcname(ib)), ': Q(out) =', q, ' m3/s, p =', pm/area, ' Pa'
   enddo
-  close(unit)
+  if ( myid == 0 ) close(unit)
 
 end subroutine
 

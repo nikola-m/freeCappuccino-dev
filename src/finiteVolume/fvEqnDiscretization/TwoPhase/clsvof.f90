@@ -47,6 +47,8 @@ module clsvof
   use geometry
   use variables, only: den, vis, visw, u, v, w
   use gradients, only: grad
+  use mpi_module, only: parallel, myid, abort_run, par_sum, par_max, par_min, par_any, halo_exchange, halo_add, &
+                        fine_halo, isproc, case_dir, cellGlobal, allgather_real
 
   implicit none
 
@@ -83,8 +85,8 @@ module clsvof
   real(dp), dimension(:), allocatable :: kappa        ! Curvature, [numTotal]
   real(dp), dimension(:), allocatable :: hs           ! Smoothed Heaviside function of lsf, [numTotal]
   real(dp), dimension(:), allocatable :: flvol        ! Volume flux through faces (along face area vector), [numFaces]
-  real(dp), dimension(:), allocatable :: fbal         ! Balanced-force correction of pressure difference, [numInnerFaces]
-  real(dp), dimension(:,:), allocatable :: fst        ! Body force per unit volume: surface tension + gravity, [3,numCells]
+  real(dp), dimension(:), allocatable :: fbal         ! Balanced-force correction of pressure difference, [numFaces] (inner and process faces)
+  real(dp), dimension(:,:), allocatable :: fst        ! Body force per unit volume: surface tension + gravity, [3,numTotal]
 
   logical :: cl_solveFlow = .true.                    ! False if the flow field is prescribed.
   real(dp) :: cl_time = 0.0_dp                        ! Time of the interface.
@@ -97,7 +99,9 @@ module clsvof
   real(dp), dimension(:), allocatable, private :: q1acc                        ! Volume of phase 1 advected through faces in the step
   real(dp), dimension(:), allocatable, private :: fvx, fvy, fvz                 ! Velocity at face centers, normal component = qeff/|S|
   logical, dimension(:), allocatable, private :: planevalid                      ! Plane of the cell is valid
-  real(dp), dimension(:), allocatable, private :: pnx, pny, pnz, pd              ! PLIC planes
+  real(dp), dimension(:), allocatable, private :: pnx, pny, pnz, pd              ! PLIC planes [numTotal]
+  real(dp), dimension(:), allocatable, private :: gcell                         ! Global index of the cells (halo slots: neighbour cells) [numTotal]
+  integer, dimension(:), allocatable, private :: gsort, gperm                    ! Sorted global cell indices and their local cells
   real(dp), dimension(:), allocatable, private :: hloc, rcell, vtet, rfrag       ! Cell size, radius, volume, plane fragment radius
   real(dp), dimension(:,:), allocatable, private :: gphi                         ! Gradient of lsf
   integer, dimension(:), allocatable, private :: cf_ia, cf_ja                    ! Cell to faces connectivity (CSR)
@@ -138,16 +142,16 @@ subroutine clsvof_init
 
   if( .not.ltransient ) then
     write(6,'(a)') ' *** CLSVOF: two-phase flow is solved only as a transient problem (ltransient = T)!'
-    stop
+    call abort_run('two-phase flow setup failed, see the message above')
   endif
 
   call check_boundaries
 
   allocate( vof(numTotal), lsf(numTotal), kappa(numTotal), hs(numTotal) )
-  allocate( flvol(numFaces), flvolo(numFaces), qeff(numFaces), fbal(numInnerFaces), fst(3,numCells) )
+  allocate( flvol(numFaces), flvolo(numFaces), qeff(numFaces), fbal(numFaces), fst(3,numTotal) )
   allocate( fvx(numFaces), fvy(numFaces), fvz(numFaces), planevalid(numCells), q1acc(numFaces) )
   q1acc = 0.0_dp
-  allocate( pnx(numCells), pny(numCells), pnz(numCells), pd(numCells) )
+  allocate( pnx(numTotal), pny(numTotal), pnz(numTotal), pd(numTotal) )
   allocate( hloc(numCells), rcell(numCells), vtet(numCells), rfrag(numCells) )
   allocate( gphi(3,numTotal) )
   allocate( mixed(numCells), bfs_queue(numCells), bfs_depth(numCells), bfs_stamp(numCells) )
@@ -172,6 +176,7 @@ subroutine clsvof_init
 
   call build_cell_faces
   call cell_sizes
+  call build_global_lookup
 
   if( lread ) then
     call clsvof_read_restart
@@ -180,6 +185,9 @@ subroutine clsvof_init
   endif
 
   ! Volume flux of the initial velocity field
+  call halo_exchange( fine_halo, u )
+  call halo_exchange( fine_halo, v )
+  call halo_exchange( fine_halo, w )
   do i=1,numInnerFaces
     ijp = owner(i)
     ijn = neighbour(i)
@@ -192,7 +200,17 @@ subroutine clsvof_init
   do ib=1,numBoundaries
     do i=1,nfaces(ib)
       ijb = iBndValueStart(ib) + i
-      flvol( startFace(ib)+i ) = u(ijb)*arx(startFace(ib)+i) + v(ijb)*ary(startFace(ib)+i) + w(ijb)*arz(startFace(ib)+i)
+      if( bctype(ib) == 'process' ) then
+        ! Process face: the neighbour is a halo cell
+        ijp = owner(startFace(ib)+i)
+        lam = facint(startFace(ib)+i)
+        uf = u(ijp) + (u(ijb)-u(ijp))*lam
+        vf = v(ijp) + (v(ijb)-v(ijp))*lam
+        wf = w(ijp) + (w(ijb)-w(ijp))*lam
+        flvol( startFace(ib)+i ) = uf*arx(startFace(ib)+i) + vf*ary(startFace(ib)+i) + wf*arz(startFace(ib)+i)
+      else
+        flvol( startFace(ib)+i ) = u(ijb)*arx(startFace(ib)+i) + v(ijb)*ary(startFace(ib)+i) + w(ijb)*arz(startFace(ib)+i)
+      endif
     enddo
   enddo
   flvolo = flvol
@@ -200,11 +218,12 @@ subroutine clsvof_init
   call update_properties
   call init_mass_flux
 
-  cl_volume0 = sum( vof(1:numCells)*vol(1:numCells) )
+  cl_volume0 = par_sum( sum( vof(1:numCells)*vol(1:numCells) ) )
 
   ! History file
-  open( newunit=cl_unit, file='clsvof_history.dat', status='replace' )
-  write(cl_unit,'(a)') '# time  V1  (V1-V10)/V10  clip  xc1 yc1 zc1  xc2 yc2 zc2  U1x U1y U1z  U2x U2y U2z  '// &
+  cl_unit = -1
+  if( myid == 0 ) open( newunit=cl_unit, file=trim(case_dir)//'clsvof_history.dat', status='replace' )
+  if( myid == 0 ) write(cl_unit,'(a)') '# time  V1  (V1-V10)/V10  clip  xc1 yc1 zc1  xc2 yc2 zc2  U1x U1y U1z  U2x U2y U2z  '// &
                        'maxU  area  contErr  nInterface'
 
   write(6,'(a)') ' '
@@ -213,7 +232,7 @@ subroutine clsvof_init
   write(6,'(a,es12.4)') '    Viscosity ratio mu1/mu2       : ', cl_mu1/cl_mu2
   write(6,'(a,es12.4)') '    Surface tension [N/m]         : ', cl_sigma
   write(6,'(a,es12.4)') '    Initial volume of phase 1     : ', cl_volume0
-  write(6,'(a,i8)')     '    Interface cells               : ', nmixed
+  write(6,'(a,i8)')     '    Interface cells               : ', par_sum( nmixed )
   write(6,'(a)') ' '
 
 end subroutine
@@ -230,13 +249,13 @@ subroutine check_boundaries
 
   do ib=1,numBoundaries
     select case( trim(bctype(ib)) )
-    case( 'wall', 'symmetry', 'empty' )
+    case( 'wall', 'symmetry', 'empty', 'process' )
       ! supported
     case default
       if( cl_solveFlow ) then
         write(6,'(3a)') ' *** CLSVOF: boundary type ''', trim(bctype(ib)), &
                         ''' is not supported by the two-phase flow solver (wall, symmetry, empty only)!'
-        stop
+        call abort_run('two-phase flow setup failed, see the message above')
       endif
     end select
   enddo
@@ -313,6 +332,13 @@ subroutine cell_sizes
     d = sqrt( (xc(neighbour(i))-xc(owner(i)))**2 + (yc(neighbour(i))-yc(owner(i)))**2 + (zc(neighbour(i))-zc(owner(i)))**2 )
     hloc(owner(i)) = min( hloc(owner(i)), d )
     hloc(neighbour(i)) = min( hloc(neighbour(i)), d )
+  enddo
+  ! Across the process faces: the centre of the neighbour cell is stored in the halo slot
+  do i=numInnerFaces+1,numFaces
+    if( .not. isproc(i-numInnerFaces) ) cycle
+    k = numCells + i - numInnerFaces
+    d = sqrt( (xc(k)-xc(owner(i)))**2 + (yc(k)-yc(owner(i)))**2 + (zc(k)-zc(owner(i)))**2 )
+    hloc(owner(i)) = min( hloc(owner(i)), d )
   enddo
 
   do inp=1,numCells
@@ -563,6 +589,8 @@ subroutine init_interface
 
   call set_boundary_values( vof )
 
+  call exchange_planes
+
   call list_mixed_cells
   call lsf_from_planes
 
@@ -611,8 +639,7 @@ subroutine shape_distance( xx, yy, zz, phi, nx, ny, nz )
 
   case default
     write(6,'(3a)') ' *** CLSVOF: unknown initial interface cl_ic = ', trim(cl_ic), ' (sphere, cylinder, plane)'
-    stop
-
+    call abort_run('two-phase flow setup failed, see the message above')
   end select
 
 end subroutine
@@ -624,17 +651,113 @@ subroutine set_boundary_values( fld )
 !
 !***********************************************************************
 !
-!  Zero gradient values of a field at boundary faces.
+!  Zero gradient values of a field at boundary faces; the halo values (neighbour cells of the process faces) are exchanged.
 !
   implicit none
   real(dp), dimension(numTotal), intent(inout) :: fld
   integer :: i
 
   do i=1,numBoundaryFaces
+    if( isproc(i) ) cycle
     fld(numCells+i) = fld( owner(numInnerFaces+i) )
   enddo
 
+  call halo_exchange( fine_halo, fld )
+
 end subroutine
+
+
+subroutine exchange_planes
+!
+!  Halo values of the PLIC planes (needed for the donor cells across the process faces).
+!
+  implicit none
+
+  call halo_exchange( fine_halo, pnx )
+  call halo_exchange( fine_halo, pny )
+  call halo_exchange( fine_halo, pnz )
+  call halo_exchange( fine_halo, pd )
+
+end subroutine
+
+
+subroutine build_global_lookup
+!
+!  Global indices of the cells (also of the halo cells) and the sorted list used to find the local cell of a global index.
+!
+  implicit none
+  integer :: i, j, n, gap, tmp
+  real(dp) :: t
+
+  allocate( gcell(numTotal) )
+  gcell = 0.0_dp
+  do i=1,numCells
+    if( parallel ) then
+      gcell(i) = real( cellGlobal(i), dp )
+    else
+      gcell(i) = real( i, dp )
+    endif
+  enddo
+  call halo_exchange( fine_halo, gcell )
+
+  if( .not. parallel ) return
+
+  n = numCells
+  allocate( gsort(n), gperm(n) )
+  do i=1,n
+    gsort(i) = cellGlobal(i)
+    gperm(i) = i
+  enddo
+  ! Shell sort
+  gap = n/2
+  do while( gap > 0 )
+    do i=gap+1,n
+      tmp = gsort(i)
+      j = i
+      t = gperm(i)
+      do while( j > gap )
+        if( gsort(j-gap) <= tmp ) exit
+        gsort(j) = gsort(j-gap)
+        gperm(j) = gperm(j-gap)
+        j = j - gap
+      enddo
+      gsort(j) = tmp
+      gperm(j) = int(t)
+    enddo
+    gap = gap/2
+  enddo
+
+end subroutine
+
+
+integer function find_local( ig )
+!
+!  Local index of the cell with the global index ig, 0 if it is not in this process.
+!
+  implicit none
+  integer, intent(in) :: ig
+  integer :: lo, hi, mid
+
+  find_local = 0
+  if( .not. parallel ) then
+    find_local = ig
+    return
+  endif
+  lo = 1
+  hi = numCells
+  do while( lo <= hi )
+    mid = (lo+hi)/2
+    if( gsort(mid) == ig ) then
+      find_local = gperm(mid)
+      return
+    elseif( gsort(mid) < ig ) then
+      lo = mid + 1
+    else
+      hi = mid - 1
+    endif
+  enddo
+
+end function
 
 
 subroutine list_mixed_cells
@@ -663,13 +786,19 @@ subroutine lsf_from_planes
 !  fragments (disks of radius rfrag in the planes) of the interface cells which have them in their layers;
 !  further cells get the capped value +-(cl_band+1.5)*h.
 !
+!  Parallel run: the layers are counted through the process faces as well. A wave (an interface cell with its plane and its
+!  depth) which leaves the subdomain through a process face is sent to all processes (allgather) and continued by the
+!  process which has the cell across the face; this is repeated until no wave crosses a process face (at most cl_band rounds).
+!
   implicit none
 
-  integer :: j, jc, inp, k, iface, ic, head, tail, depth, kk
-  real(dp) :: sg, dist, absd, cap, sj, tx, ty, tz, tt, ex, qx, qy, qz
-  real(dp), dimension(:), allocatable :: absmin
+  integer :: j, jc, inp, nexit, round, nrec, r, il, nglob
+  real(dp) :: cap, sj, jd(8)
+  real(dp), dimension(:), allocatable :: absmin, grec
+  real(dp), dimension(:,:), allocatable :: xr
 
-  allocate( absmin(numCells) )
+  allocate( absmin(numCells), xr(10,64) )
+  nexit = 0
 
   do inp=1,numCells
     cap = ( cl_band + 1.5_dp )*hloc(inp)
@@ -684,18 +813,59 @@ subroutine lsf_from_planes
   do j=1,nmixed
 
     jc = mixed(j)
-    stamp = stamp + 1
-    head = 1
-    tail = 1
-    bfs_queue(1) = jc
-    bfs_depth(1) = 0
-    bfs_stamp(jc) = stamp
 
     ! Foot point of the cell center on the plane and the signed distance
     sj = pnx(jc)*xc(jc) + pny(jc)*yc(jc) + pnz(jc)*zc(jc) - pd(jc)
-    qx = xc(jc) - sj*pnx(jc)
-    qy = yc(jc) - sj*pny(jc)
-    qz = zc(jc) - sj*pnz(jc)
+    jd = (/ pnx(jc), pny(jc), pnz(jc), pd(jc), xc(jc) - sj*pnx(jc), yc(jc) - sj*pny(jc), zc(jc) - sj*pnz(jc), rfrag(jc) /)
+
+    call run_wave( jc, 0, jd )
+
+  enddo
+
+  ! Waves which crossed the process faces
+  if( parallel ) then
+    do round=1,cl_band+1
+      call allgather_real( 10*nexit, reshape( xr(:,1:nexit), (/ 10*nexit /) ), nglob, grec )
+      nrec = nglob/10
+      if( nrec == 0 ) exit
+      nexit = 0
+      do r=1,nrec
+        il = find_local( nint( grec(10*(r-1)+1) ) )
+        if( il > 0 ) call run_wave( il, nint( grec(10*(r-1)+2) ), grec(10*(r-1)+3:10*r) )
+      enddo
+      deallocate( grec )
+    enddo
+  endif
+
+  ! Exact values in interface cells
+  do j=1,nmixed
+    jc = mixed(j)
+    lsf(jc) = pnx(jc)*xc(jc) + pny(jc)*yc(jc) + pnz(jc)*zc(jc) - pd(jc)
+  enddo
+
+  call set_boundary_values( lsf )
+
+  deallocate( absmin, xr )
+
+  if( cl_nReinit > 0 ) call reinitialize_pde
+
+contains
+
+  subroutine run_wave( start, depth0, jw )
+    ! Breadth first search from the cell 'start' (depth depth0) up to cl_band layers; jw: plane, foot point, fragment radius
+    implicit none
+    integer, intent(in) :: start, depth0
+    real(dp), intent(in) :: jw(8)
+
+    integer :: head, tail, ic, depth, k, iface, kk, ibf
+    real(dp) :: sg, absd, tx, ty, tz, tt, ex
+
+    stamp = stamp + 1
+    head = 1
+    tail = 1
+    bfs_queue(1) = start
+    bfs_depth(1) = depth0
+    bfs_stamp(start) = stamp
 
     do while( head <= tail )
 
@@ -703,13 +873,13 @@ subroutine lsf_from_planes
       depth = bfs_depth(head)
       head = head + 1
 
-      ! Distance of the cell center ic to the fragment of the plane of cell jc
-      sg = pnx(jc)*xc(ic) + pny(jc)*yc(ic) + pnz(jc)*zc(ic) - pd(jc)
-      tx = xc(ic) - sg*pnx(jc) - qx
-      ty = yc(ic) - sg*pny(jc) - qy
-      tz = zc(ic) - sg*pnz(jc) - qz
+      ! Distance of the cell center ic to the fragment of the plane
+      sg = jw(1)*xc(ic) + jw(2)*yc(ic) + jw(3)*zc(ic) - jw(4)
+      tx = xc(ic) - sg*jw(1) - jw(5)
+      ty = yc(ic) - sg*jw(2) - jw(6)
+      tz = zc(ic) - sg*jw(3) - jw(7)
       tt = sqrt( tx**2 + ty**2 + tz**2 )
-      ex = max( 0.0_dp, tt - rfrag(jc) )
+      ex = max( 0.0_dp, tt - jw(8) )
       absd = sqrt( sg**2 + ex**2 )
 
       if( absd < absmin(ic) ) then
@@ -720,7 +890,11 @@ subroutine lsf_from_planes
       if( depth < cl_band ) then
         do k=cf_ia(ic), cf_ia(ic+1)-1
           iface = cf_ja(k)
-          if( iface > numInnerFaces ) cycle
+          if( iface > numInnerFaces ) then
+            ibf = iface - numInnerFaces
+            if( isproc(ibf) ) call push_exit( numCells + ibf, depth + 1, jw )
+            cycle
+          endif
           kk = owner(iface)
           if( kk == ic ) kk = neighbour(iface)
           if( bfs_stamp(kk) /= stamp ) then
@@ -734,19 +908,26 @@ subroutine lsf_from_planes
 
     enddo
 
-  enddo
+  end subroutine
 
-  ! Exact values in interface cells
-  do j=1,nmixed
-    jc = mixed(j)
-    lsf(jc) = pnx(jc)*xc(jc) + pny(jc)*yc(jc) + pnz(jc)*zc(jc) - pd(jc)
-  enddo
+  subroutine push_exit( slot, depth, jw )
+    ! The wave leaves through a process face: global index of the cell across it, its depth and the data of the wave
+    implicit none
+    integer, intent(in) :: slot, depth
+    real(dp), intent(in) :: jw(8)
+    real(dp), dimension(:,:), allocatable :: tmp
 
-  call set_boundary_values( lsf )
+    if( nexit == size(xr,2) ) then
+      allocate( tmp(10,2*nexit) )
+      tmp(:,1:nexit) = xr(:,1:nexit)
+      call move_alloc( tmp, xr )
+    endif
+    nexit = nexit + 1
+    xr(1,nexit) = gcell(slot)
+    xr(2,nexit) = real( depth, dp )
+    xr(3:10,nexit) = jw
 
-  deallocate( absmin )
-
-  if( cl_nReinit > 0 ) call reinitialize_pde
+  end subroutine
 
 end subroutine
 
@@ -763,7 +944,7 @@ subroutine reinitialize_pde
 !
   implicit none
 
-  integer :: it, i, ijp, ijn, inp, ib
+  integer :: it, i, ijp, ijn, inp, ib, kk
   real(dp) :: dtau, fc, gx, gy, gz, gm, s0
   real(dp), dimension(:), allocatable :: phi0, phin
   logical, dimension(:), allocatable :: fixed
@@ -780,6 +961,11 @@ subroutine reinitialize_pde
       if( vof(owner(i)) > cl_fmin .and. vof(owner(i)) < 1.0_dp-cl_fmin ) fixed(neighbour(i)) = .true.
       if( vof(neighbour(i)) > cl_fmin .and. vof(neighbour(i)) < 1.0_dp-cl_fmin ) fixed(owner(i)) = .true.
     endif
+  enddo
+  do i=numInnerFaces+1,numFaces
+    if( .not. isproc(i-numInnerFaces) ) cycle
+    kk = numCells + i - numInnerFaces
+    if( vof(kk) > cl_fmin .and. vof(kk) < 1.0_dp-cl_fmin ) fixed(owner(i)) = .true.
   enddo
 
   do it=1,cl_nReinit
@@ -800,7 +986,21 @@ subroutine reinitialize_pde
       gphi(2,ijp) = gphi(2,ijp) + fc*ary(i);  gphi(2,ijn) = gphi(2,ijn) - fc*ary(i)
       gphi(3,ijp) = gphi(3,ijp) + fc*arz(i);  gphi(3,ijn) = gphi(3,ijn) - fc*arz(i)
     enddo
+    do i=numInnerFaces+1,numFaces
+      if( .not. isproc(i-numInnerFaces) ) cycle
+      ijp = owner(i)
+      kk = numCells + i - numInnerFaces
+      if( abs(lsf(ijp)) <= abs(lsf(kk)) ) then
+        fc = lsf(ijp)
+      else
+        fc = lsf(kk)
+      endif
+      gphi(1,ijp) = gphi(1,ijp) + fc*arx(i)
+      gphi(2,ijp) = gphi(2,ijp) + fc*ary(i)
+      gphi(3,ijp) = gphi(3,ijp) + fc*arz(i)
+    enddo
     do i=1,numBoundaryFaces
+      if( isproc(i) ) cycle
       ijp = owner(numInnerFaces+i)
       fc = lsf(ijp)
       gphi(1,ijp) = gphi(1,ijp) + fc*arx(numInnerFaces+i)
@@ -845,6 +1045,11 @@ subroutine clsvof_advance
   if( .not. twoPhase ) return
 
   dt = timestep
+
+  ! Halo values of the velocity (face velocities)
+  call halo_exchange( fine_halo, u )
+  call halo_exchange( fine_halo, v )
+  call halo_exchange( fine_halo, w )
 
   ! 1. Volume flux for the advection
   if( cl_solveFlow ) then
@@ -918,7 +1123,7 @@ subroutine advective_courant( q, dt, cflmax )
     if( q(i) > 0.0_dp ) outv(owner(i)) = outv(owner(i)) + q(i)
   enddo
 
-  cflmax = maxval( outv*dt/vol(1:numCells) )
+  cflmax = par_max( maxval( outv*dt/vol(1:numCells) ) )
 
   deallocate( outv )
 
@@ -941,6 +1146,8 @@ subroutine update_plane_constants
     endif
     call plane_constant( inp, pnx(inp), pny(inp), pnz(inp), vof(inp), pd(inp) )
   enddo
+
+  call exchange_planes
 
 end subroutine
 
@@ -978,6 +1185,8 @@ subroutine reconstruct_planes
     call plane_constant( inp, nx, ny, nz, vof(inp), pd(inp) )
   enddo
 
+  call exchange_planes
+
 end subroutine
 
 
@@ -1002,6 +1211,9 @@ subroutine youngs_normal( inp, nx, ny, nz )
       else
         fx = fx - fc*arx(iface); fy = fy - fc*ary(iface); fz = fz - fc*arz(iface)
       endif
+    elseif( isproc(iface-numInnerFaces) ) then
+      fc = 0.5_dp*( vof(inp) + vof(numCells+iface-numInnerFaces) )
+      fx = fx + fc*arx(iface); fy = fy + fc*ary(iface); fz = fz + fc*arz(iface)
     endif
   enddo
   gm = sqrt( fx**2 + fy**2 + fz**2 )
@@ -1036,9 +1248,10 @@ subroutine advect_vof( q, dt )
   real(dp) :: qq, frac, q1, vtot, vnew
   real(dp), dimension(:), allocatable :: vold, divq, fnew
 
-  allocate( vold(numCells), divq(numCells), fnew(numCells) )
+  allocate( vold(numCells), divq(numCells), fnew(numTotal) )
   vold = vof(1:numCells)
-  fnew = vold
+  fnew = 0.0_dp
+  fnew(1:numCells) = vold
   divq = 0.0_dp
 
   do i=1,numInnerFaces
@@ -1060,8 +1273,27 @@ subroutine advect_vof( q, dt )
     fnew(ijn) = fnew(ijn) + q1/vol(ijn)
   enddo
 
+  ! Process faces (parallel run): the donor is the owner cell or the halo cell, with the halo values of vof and of the plane
+  do iface=numInnerFaces+1,numFaces
+    if( .not. isproc(iface-numInnerFaces) ) cycle
+    qq = q(iface)
+    ijp = owner(iface)
+    divq(ijp) = divq(ijp) + qq
+    if( abs(qq) < small ) cycle
+    if( qq > 0.0_dp ) then
+      donor = ijp
+    else
+      donor = numCells + iface - numInnerFaces
+    endif
+    frac = donor_fraction( donor, iface, dt )
+    q1 = sign( frac*abs(qq)*dt, qq )
+    q1acc(iface) = q1acc(iface) + q1
+    fnew(ijp) = fnew(ijp) - q1/vol(ijp)
+  enddo
+
   ! Open boundaries (only used by the pure advection tests; the flow solver supports closed domains)
   do iface=numInnerFaces+1,numFaces
+    if( isproc(iface-numInnerFaces) ) cycle
     qq = q(iface)
     ijp = owner(iface)
     divq(ijp) = divq(ijp) + qq
@@ -1084,7 +1316,7 @@ subroutine advect_vof( q, dt )
   ! defect is redistributed to the neighbour cells, so the total volume is conserved.
   call redistribute_defects( fnew )
 
-  vof(1:numCells) = fnew
+  vof(1:numCells) = fnew(1:numCells)
   call set_boundary_values( vof )
 
   deallocate( vold, divq, fnew )
@@ -1173,17 +1405,24 @@ subroutine face_velocities( q, t )
   implicit none
   real(dp), dimension(numFaces), intent(in) :: q
   real(dp), intent(in) :: t
-  integer :: i
+  integer :: i, ijp, ijn
   real(dp) :: lam, are, nx, ny, nz, un
   real(dp), dimension(3) :: uv
 
   do i=1,numFaces
     if( cl_solveFlow ) then
+      ijn = 0
       if( i <= numInnerFaces ) then
+        ijn = neighbour(i)
+      elseif( isproc(i-numInnerFaces) ) then
+        ijn = numCells + i - numInnerFaces
+      endif
+      if( ijn > 0 ) then
+        ijp = owner(i)
         lam = facint(i)
-        uv(1) = u(owner(i)) + lam*( u(neighbour(i)) - u(owner(i)) )
-        uv(2) = v(owner(i)) + lam*( v(neighbour(i)) - v(owner(i)) )
-        uv(3) = w(owner(i)) + lam*( w(neighbour(i)) - w(owner(i)) )
+        uv(1) = u(ijp) + lam*( u(ijn) - u(ijp) )
+        uv(2) = v(ijp) + lam*( v(ijn) - v(ijp) )
+        uv(3) = w(ijp) + lam*( w(ijn) - w(ijp) )
       else
         uv = 0.0_dp
       endif
@@ -1232,17 +1471,22 @@ subroutine redistribute_defects( f )
 !  (cells with room for phase 1 for an overshoot, cells with phase 1 for an undershoot). A few Jacobi passes;
 !  what remains is accumulated in cl_clipVol (volume of phase 1 removed, negative: added).
 !
+!  Parallel run: the neighbours across the process faces are the halo cells; what they receive is accumulated in the halo
+!  slots and added to the cells of the neighbouring process (halo_add) at the end of the pass.
+!
   implicit none
-  real(dp), dimension(numCells), intent(inout) :: f
+  real(dp), dimension(numTotal), intent(inout) :: f
 
   integer :: pass, inp, k, iface, kk
   real(dp) :: d, cap, tot, give
   real(dp), dimension(:), allocatable :: add
   logical :: any_defect
 
-  allocate( add(numCells) )
+  allocate( add(numTotal) )
 
   do pass=1,6
+
+    call halo_exchange( fine_halo, f )
 
     add = 0.0_dp
     any_defect = .false.
@@ -1260,9 +1504,8 @@ subroutine redistribute_defects( f )
       tot = 0.0_dp
       do k=cf_ia(inp), cf_ia(inp+1)-1
         iface = cf_ja(k)
-        if( iface > numInnerFaces ) cycle
-        kk = owner(iface)
-        if( kk == inp ) kk = neighbour(iface)
+        kk = face_neighbour( iface, inp )
+        if( kk == 0 ) cycle
         if( d > 0.0_dp ) then
           tot = tot + max( 0.0_dp, 1.0_dp - f(kk) )*vol(kk)
         else
@@ -1277,9 +1520,8 @@ subroutine redistribute_defects( f )
       cl_clipVol = cl_clipVol + d - sign( give, d )
       do k=cf_ia(inp), cf_ia(inp+1)-1
         iface = cf_ja(k)
-        if( iface > numInnerFaces ) cycle
-        kk = owner(iface)
-        if( kk == inp ) kk = neighbour(iface)
+        kk = face_neighbour( iface, inp )
+        if( kk == 0 ) cycle
         if( d > 0.0_dp ) then
           cap = max( 0.0_dp, 1.0_dp - f(kk) )*vol(kk)
         else
@@ -1289,8 +1531,11 @@ subroutine redistribute_defects( f )
       enddo
     enddo
 
-    f = f + add
-    if( .not. any_defect ) exit
+    ! Contributions to the cells of the neighbouring processes
+    call halo_add( fine_halo, add )
+
+    f(1:numCells) = f(1:numCells) + add(1:numCells)
+    if( .not. par_any( any_defect ) ) exit
 
   enddo
 
@@ -1315,6 +1560,25 @@ subroutine redistribute_defects( f )
   deallocate( add )
 
 end subroutine
+
+
+integer function face_neighbour( iface, inp )
+!
+!  The cell on the other side of the face of the cell inp: a cell of this process, a halo slot (process face),
+!  0 for the other boundary faces.
+!
+  implicit none
+  integer, intent(in) :: iface, inp
+
+  if( iface > numInnerFaces ) then
+    face_neighbour = 0
+    if( isproc(iface-numInnerFaces) ) face_neighbour = numCells + iface - numInnerFaces
+  else
+    face_neighbour = owner(iface)
+    if( face_neighbour == inp ) face_neighbour = neighbour(iface)
+  endif
+
+end function
 
 
 subroutine plane_values( pt, inp, st )
@@ -1409,8 +1673,34 @@ subroutine lsf_rhs( phi, q, rhs )
     rhs(ijn) = rhs(ijn) + qq*( pf - phi(ijn) )/vol(ijn)
   enddo
 
+  ! Process faces (parallel run): owner row
+  do iface=numInnerFaces+1,numFaces
+    if( .not. isproc(iface-numInnerFaces) ) cycle
+    qq = q(iface)
+    ijp = owner(iface)
+    ijn = numCells + iface - numInnerFaces
+    if( qq >= 0.0_dp ) then
+      ic = ijp
+      id = ijn
+    else
+      ic = ijn
+      id = ijp
+    endif
+    dphi = phi(id) - phi(ic)
+    if( abs(dphi) < 1.0e-14_dp ) then
+      pf = phi(ic)
+    else
+      gd = gphi(1,ic)*(xc(id)-xc(ic)) + gphi(2,ic)*(yc(id)-yc(ic)) + gphi(3,ic)*(zc(id)-zc(ic))
+      r = 2.0_dp*gd/dphi - 1.0_dp
+      psi = ( r + abs(r) )/( 1.0_dp + abs(r) )
+      pf = phi(ic) + 0.5_dp*psi*dphi
+    endif
+    rhs(ijp) = rhs(ijp) - qq*( pf - phi(ijp) )/vol(ijp)
+  enddo
+
   ! Inflow through open boundaries (pure advection tests): value of phase 2
   do iface=numInnerFaces+1,numFaces
+    if( isproc(iface-numInnerFaces) ) cycle
     qq = q(iface)
     ijp = owner(iface)
     if( qq < 0.0_dp ) then
@@ -1482,8 +1772,10 @@ subroutine update_properties
     endif
   enddo
   do i=1,numBoundaryFaces
+    if( isproc(i) ) cycle
     nrm(:,numCells+i) = nrm(:,owner(numInnerFaces+i))
   enddo
+  call halo_exchange( fine_halo, nrm )
 
   kappa(1:numCells) = 0.0_dp
   do i=1,numInnerFaces
@@ -1501,7 +1793,22 @@ subroutine update_properties
     kappa(ijp) = kappa(ijp) - flux
     kappa(ijn) = kappa(ijn) + flux
   enddo
+  do iface=numInnerFaces+1,numFaces
+    if( .not. isproc(iface-numInnerFaces) ) cycle
+    ijp = owner(iface)
+    ijn = numCells + iface - numInnerFaces
+    lam = facint(iface)
+    gx = nrm(1,ijp) + lam*( nrm(1,ijn) - nrm(1,ijp) )
+    gy = nrm(2,ijp) + lam*( nrm(2,ijn) - nrm(2,ijp) )
+    gz = nrm(3,ijp) + lam*( nrm(3,ijn) - nrm(3,ijp) )
+    gm = sqrt( gx**2 + gy**2 + gz**2 )
+    if( gm > small ) then
+      gx = gx/gm; gy = gy/gm; gz = gz/gm
+    endif
+    kappa(ijp) = kappa(ijp) - ( gx*arx(iface) + gy*ary(iface) + gz*arz(iface) )
+  enddo
   do i=1,numBoundaryFaces
+    if( isproc(i) ) cycle
     iface = numInnerFaces + i
     ijp = owner(iface)
     kappa(ijp) = kappa(ijp) - ( nrm(1,ijp)*arx(iface) + nrm(2,ijp)*ary(iface) + nrm(3,ijp)*arz(iface) )
@@ -1523,7 +1830,17 @@ subroutine update_properties
     gh(2,ijp) = gh(2,ijp) + hf*ary(i);  gh(2,ijn) = gh(2,ijn) - hf*ary(i)
     gh(3,ijp) = gh(3,ijp) + hf*arz(i);  gh(3,ijn) = gh(3,ijn) - hf*arz(i)
   enddo
+  do iface=numInnerFaces+1,numFaces
+    if( .not. isproc(iface-numInnerFaces) ) cycle
+    ijp = owner(iface)
+    ijn = numCells + iface - numInnerFaces
+    hf = hs(ijp) + facint(iface)*( hs(ijn) - hs(ijp) )
+    gh(1,ijp) = gh(1,ijp) + hf*arx(iface)
+    gh(2,ijp) = gh(2,ijp) + hf*ary(iface)
+    gh(3,ijp) = gh(3,ijp) + hf*arz(iface)
+  enddo
   do i=1,numBoundaryFaces
+    if( isproc(i) ) cycle
     iface = numInnerFaces + i
     ijp = owner(iface)
     hf = hs(ijp)
@@ -1538,12 +1855,18 @@ subroutine update_properties
     fst(2,inp) = cl_sigma*kappa(inp)*gh(2,inp)/vol(inp) + ( den(inp) - densit )*gravy
     fst(3,inp) = cl_sigma*kappa(inp)*gh(3,inp)/vol(inp) + ( den(inp) - densit )*gravz
   enddo
+  call halo_exchange( fine_halo, fst )
 
   ! Balanced-force correction: difference between the compact (face) form of the force and the interpolated cell forces,
   ! projected on the line between the cell centers; it enters the Rhie-Chow flux as an additional pressure difference.
-  do i=1,numInnerFaces
+  do i=1,numFaces
+    if( i > numInnerFaces ) then
+      if( .not. isproc(i-numInnerFaces) ) cycle
+      ijn = numCells + i - numInnerFaces
+    else
+      ijn = neighbour(i)
+    endif
     ijp = owner(i)
-    ijn = neighbour(i)
     lam = facint(i)
     dx = xc(ijn) - xc(ijp)
     dy = yc(ijn) - yc(ijp)
@@ -1591,7 +1914,11 @@ subroutine init_mass_flux
     flmass(i) = ( den(owner(i)) + facint(i)*( den(neighbour(i)) - den(owner(i)) ) )*flvol(i)
   enddo
   do iface=numInnerFaces+1,numFaces
-    flmass(iface) = den(owner(iface))*flvol(iface)
+    if( isproc(iface-numInnerFaces) ) then
+      flmass(iface) = ( den(owner(iface)) + facint(iface)*( den(numCells+iface-numInnerFaces) - den(owner(iface)) ) )*flvol(iface)
+    else
+      flmass(iface) = den(owner(iface))*flvol(iface)
+    endif
   enddo
 
 end subroutine
@@ -1659,8 +1986,7 @@ subroutine vector_potential( xx, yy, zz, t, aa )
 
   case default
     write(6,'(3a)') ' *** CLSVOF: unknown cl_flow = ', trim(cl_flow), ' (solve, translate, rotate, vortex)'
-    stop
-
+    call abort_run('two-phase flow setup failed, see the message above')
   end select
 
 end subroutine
@@ -1721,11 +2047,13 @@ subroutine clsvof_monitor
 !
 !  One line of clsvof_history.dat per time step: volume of phase 1, its change, clipped volume,
 !  centroids and mean velocities of both phases, max. velocity, interface area, continuity error.
+!  (Parallel run: global values, written by the process 0.)
 !
   implicit none
 
-  integer :: inp, j
-  real(dp) :: v1, v2, w1, w2, c1(3), c2(3), u1(3), u2(3), umax, area, vf, m1, m2
+  integer :: inp, j, k, nint
+  real(dp) :: v1, v2, w1, w2, c1(3), c2(3), u1(3), u2(3), umax, area, clip
+  real(dp) :: sv(16)
 
   v1 = 0.0_dp; v2 = 0.0_dp
   c1 = 0.0_dp; c2 = 0.0_dp; u1 = 0.0_dp; u2 = 0.0_dp
@@ -1743,6 +2071,19 @@ subroutine clsvof_monitor
     umax = max( umax, sqrt( u(inp)**2 + v(inp)**2 + w(inp)**2 ) )
   enddo
 
+  area = 0.0_dp
+  do j=1,nmixed
+    inp = mixed(j)
+    area = area + plane_area( inp, pnx(inp), pny(inp), pnz(inp), pd(inp) )
+  enddo
+
+  ! Global sums
+  sv = (/ v1, v2, c1, c2, u1, u2, area, cl_clipVol /)
+  sv = par_sum( sv )
+  v1 = sv(1); v2 = sv(2); c1 = sv(3:5); c2 = sv(6:8); u1 = sv(9:11); u2 = sv(12:14); area = sv(15); clip = sv(16)
+  umax = par_max( umax )
+  nint = par_sum( nmixed )
+
   if( v1 > small ) then
     c1 = c1/v1
     u1 = u1/v1
@@ -1752,14 +2093,10 @@ subroutine clsvof_monitor
     u2 = u2/v2
   endif
 
-  area = 0.0_dp
-  do j=1,nmixed
-    inp = mixed(j)
-    area = area + plane_area( inp, pnx(inp), pny(inp), pnz(inp), pd(inp) )
-  enddo
+  if( myid /= 0 ) return
 
   write(cl_unit,'(es15.7,2es17.9,es12.4,12es15.7,es14.6,es14.6,es11.3,i7)') &
-    cl_time, v1, (v1-cl_volume0)/max(cl_volume0,small), cl_clipVol, c1, c2, u1, u2, umax, area, cl_contErr, nmixed
+    cl_time, v1, (v1-cl_volume0)/max(cl_volume0,small), clip, c1, c2, u1, u2, umax, area, cl_contErr, nint
   flush(cl_unit)
 
 end subroutine
@@ -1787,7 +2124,7 @@ subroutine clsvof_read_restart
   inquire( file='clsvof.restart', exist=ex )
   if( .not. ex ) then
     write(6,'(a)') ' *** CLSVOF: lread = T but the file clsvof.restart does not exist!'
-    stop
+    call abort_run('two-phase flow setup failed, see the message above')
   endif
 
   open( newunit=iu, file='clsvof.restart', form='unformatted', access='stream', status='old' )

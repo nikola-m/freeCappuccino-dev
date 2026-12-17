@@ -38,6 +38,7 @@ subroutine init
   use hemodynamic_inflow, only: inflow_init, inflow_apply
   use wall_hemodynamics, only: wss_calc, hemo_init
   use node_interpolation
+  use mpi_module, only: halo_exchange, fine_halo, par_sum
 
 #ifdef LIS
   use LIS_linear_solvers, only: lis_create_solver
@@ -195,6 +196,19 @@ subroutine init
 !******* Initialization of mass fluxes at inner and boundary faces ******
 !
 
+  ! Parallel run: halo cells values of the initial fields
+  if ( fine_halo%n > 0 ) then
+    call halo_exchange( fine_halo, u )
+    call halo_exchange( fine_halo, v )
+    call halo_exchange( fine_halo, w )
+    call halo_exchange( fine_halo, den )
+    if ( calcEpot ) then
+      call halo_exchange( fine_halo, bmagx )
+      call halo_exchange( fine_halo, bmagy )
+      call halo_exchange( fine_halo, bmagz )
+    endif
+  endif
+
   ! Initialize mass flow on inner faces
   do i=1,numInnerFaces
 
@@ -210,6 +224,22 @@ subroutine init
 
     flmass(i) = den(ijp)*(arx(i)*ui+ary(i)*vi+arz(i)*wi)
 
+  enddo
+
+  ! Process faces (parallel run): the neighbour cell is the halo cell
+  do ib=1,numBoundaries
+    if ( bctype(ib) /= 'process' ) cycle
+    do i=1,nfaces(ib)
+      iface = startFace(ib) + i
+      ijp = owner(iface)
+      ijn = iBndValueStart(ib) + i
+      fxn = facint(iface)
+      fxp = 1.0_dp-fxn
+      ui = u(ijp)*fxp + u(ijn)*fxn
+      vi = v(ijp)*fxp + v(ijn)*fxn
+      wi = w(ijp)*fxp + w(ijn)*fxn
+      flmass(iface) = den(ijp)*(arx(iface)*ui+ary(iface)*vi+arz(iface)*wi)
+    enddo
   enddo
 
   flomas = 0.0_dp   ! summed over all inlets below
@@ -255,6 +285,10 @@ subroutine init
     endif 
 
   enddo
+
+  ! Total (over all processes) mass flow in and outlet area
+  flomas = par_sum( flomas )
+  outare = par_sum( outare )
 
   ! Average velocity at outlet boundary
   uav = flomas/(densit*max(outare,1.0e-300_dp))   ! no outlet: outare = 0

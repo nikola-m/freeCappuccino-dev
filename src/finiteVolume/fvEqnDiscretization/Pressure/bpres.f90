@@ -45,7 +45,7 @@ subroutine bpres(p,istage)
     do ib=1,numBoundaries
       
 
-      if ( bctype(ib) /= 'pressure' ) then 
+      if ( bctype(ib) /= 'pressure' .and. bctype(ib) /= 'process' ) then 
 
         do i=1,nfaces(ib)
 

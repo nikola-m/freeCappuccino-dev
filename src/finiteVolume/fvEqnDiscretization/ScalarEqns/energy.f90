@@ -87,6 +87,7 @@ module energy_equation
   use gradients
   use sparse_matrix
   use linear_solvers
+  use mpi_module, only: halo_exchange, fine_halo, par_min, par_max
 
   implicit none
 
@@ -455,6 +456,8 @@ subroutine assemble_energy_equation( formulation )
 
   integer :: i, k, l, ib, inp, ijp, ijn, ijb, iface, iftwin, iPer
   integer, allocatable :: per_face(:), per_twin(:)     ! faces of the periodic pairs, in the order of the CSR indices
+  integer, allocatable :: proc_face(:)                 ! faces of the process boundaries (parallel run)
+  integer :: kij, kji, lper, lproc
   real(dp) :: lam, sx, sy, sz, dx, dy, dz, Dfb, Dff
   real(dp) :: m, apot, dpdt
   real(dp) :: gam_f, k_f, d_diff
@@ -482,6 +485,21 @@ subroutine assemble_energy_equation( formulation )
     Cv = E + p/( den + small )
   else
     Cv = E
+  endif
+
+  ! Parallel run: halo cell values of the fields used on the process faces
+  if ( fine_halo%n > 0 ) then
+    call halo_exchange( fine_halo, E )
+    call halo_exchange( fine_halo, Cv )
+    call halo_exchange( fine_halo, T )
+    call halo_exchange( fine_halo, p )
+    call halo_exchange( fine_halo, den )
+    call halo_exchange( fine_halo, vis )
+    call halo_exchange( fine_halo, kth )
+    call halo_exchange( fine_halo, cxf )
+    call halo_exchange( fine_halo, u )
+    call halo_exchange( fine_halo, v )
+    call halo_exchange( fine_halo, w )
   endif
 
   ! Gradients
@@ -578,7 +596,19 @@ subroutine assemble_energy_equation( formulation )
     enddo
   enddo
 
-  do l=1,numInnerFaces+numPeriodic
+  ! Process faces (parallel run): the neighbour is a halo cell, only the row of the owner cell is assembled
+  allocate( proc_face(numProcFaces) )
+  l = 0
+  do ib=1,numBoundaries
+    if ( bctype(ib) /= 'process' ) cycle
+    do i=1,nfaces(ib)
+      l = l + 1
+      proc_face(l) = startFace(ib) + i
+    enddo
+  enddo
+  lper = numInnerFaces + numPeriodic
+
+  do l=1,numInnerFaces+numPeriodic+numProcFaces
 
     if ( l <= numInnerFaces ) then
       iface = l
@@ -587,6 +617,13 @@ subroutine assemble_energy_equation( formulation )
       lam = facint(l)
       dx = xc(ijn)-xc(ijp); dy = yc(ijn)-yc(ijp); dz = zc(ijn)-zc(ijp)
       Dff = Df(l)
+    elseif ( l > lper ) then
+      iface = proc_face(l-lper)
+      ijp = owner(iface)
+      ijn = numCells + ( iface - numInnerFaces )
+      lam = facint(iface)
+      dx = xc(ijn)-xc(ijp); dy = yc(ijn)-yc(ijp); dz = zc(ijn)-zc(ijp)
+      Dff = Df(iface)
     else
       iface  = per_face(l-numInnerFaces)
       iftwin = per_twin(l-numInnerFaces)
@@ -606,16 +643,24 @@ subroutine assemble_energy_equation( formulation )
     !-------------------------------------------------------------------
     m = flmass(iface)
 
+    ! Positions of the matrix elements (row ijp, column ijn) and (row ijn, column ijp); the latter is not assembled
+    ! on a process face (halo cell has no row in this subdomain)
+    if ( l > lper ) then
+      kij = kpro(iface-numInnerFaces)
+      kji = 0
+    else
+      kij = icell_jcell_csr_index(l)
+      kji = jcell_icell_csr_index(l)
+    endif
+
     ! IMPLICIT PART: first-order upwind (UDS)
-    k = icell_jcell_csr_index(l)
-    a(k) = a(k) + min( m, 0.0_dp )
-    k = jcell_icell_csr_index(l)
-    a(k) = a(k) - max( m, 0.0_dp )
+    a(kij) = a(kij) + min( m, 0.0_dp )
+    if ( kji > 0 ) a(kji) = a(kji) - max( m, 0.0_dp )
 
     if ( conservativeEn ) then
       ! diagonal = sp - sum of off-diagonals, adds sum of outflow fluxes only if sum(mdot) is added to sp
       sp(ijp) = sp(ijp) + m
-      sp(ijn) = sp(ijn) - m
+      if ( ijn <= numCells ) sp(ijn) = sp(ijn) - m
     endif
 
     ! EXPLICIT PART: higher-order correction (deferred), phi_f_uds of the convected variable
@@ -630,6 +675,8 @@ subroutine assemble_energy_equation( formulation )
     if ( convection_scheme /= UDS ) then
       if ( l <= numInnerFaces ) then
         phi_ho = compute_face_value_ho( ijp, ijn, l, m, convection_scheme, limiter_type )
+      elseif ( l > lper ) then
+        phi_ho = compute_face_value_ho( ijp, ijn, iface, m, convection_scheme, limiter_type )
       else
         phi_ho = 0.5_dp*( Cv(ijp) + Cv(ijn) )      ! periodic faces: central
       endif
@@ -637,12 +684,12 @@ subroutine assemble_energy_equation( formulation )
     endif
 
     su(ijp) = su(ijp) - deferred
-    su(ijn) = su(ijn) + deferred
+    if ( ijn <= numCells ) su(ijn) = su(ijn) + deferred
 
     ! Non-conservative form of the p/rho part of the TOTAL_ENERGY convected quantity:  - (p/rho)_C sum(mdot)
     if ( .not. conservativeEn .and. formulation == TOTAL_ENERGY ) then
       su(ijp) = su(ijp) + m*p(ijp)/( den(ijp)+small )
-      su(ijn) = su(ijn) - m*p(ijn)/( den(ijn)+small )
+      if ( ijn <= numCells ) su(ijn) = su(ijn) - m*p(ijn)/( den(ijn)+small )
     endif
 
     !-------------------------------------------------------------------
@@ -652,10 +699,8 @@ subroutine assemble_energy_equation( formulation )
     gam_f = ( kth(ijp)/cxf(ijp) )*( 1.0_dp-lam ) + ( kth(ijn)/cxf(ijn) )*lam
     d_diff = gam_f*Dff
 
-    k = icell_jcell_csr_index(l)
-    a(k) = a(k) - d_diff
-    k = jcell_icell_csr_index(l)
-    a(k) = a(k) - d_diff
+    a(kij) = a(kij) - d_diff
+    if ( kji > 0 ) a(kji) = a(kji) - d_diff
 
     ! True heat flux into P through the face:  k [ Df (T_N - T_P) + grad T_f . (S - Df d) ]
     true_flux = k_f*( Dff*( T(ijn)-T(ijp) ) &
@@ -667,7 +712,7 @@ subroutine assemble_energy_equation( formulation )
     impl_flux = d_diff*( E(ijn)-E(ijp) )
 
     su(ijp) = su(ijp) + ( true_flux - impl_flux )
-    su(ijn) = su(ijn) - ( true_flux - impl_flux )
+    if ( ijn <= numCells ) su(ijn) = su(ijn) - ( true_flux - impl_flux )
 
     !-------------------------------------------------------------------
     ! Work of the viscous stresses  div(tau.U)  (total forms), explicit
@@ -685,12 +730,12 @@ subroutine assemble_energy_equation( formulation )
       vf = v(ijp)*(1.0_dp-lam) + v(ijn)*lam
       wf = w(ijp)*(1.0_dp-lam) + w(ijn)*lam
       su(ijp) = su(ijp) + tx*uf + ty*vf + tz*wf
-      su(ijn) = su(ijn) - ( tx*uf + ty*vf + tz*wf )
+      if ( ijn <= numCells ) su(ijn) = su(ijn) - ( tx*uf + ty*vf + tz*wf )
     endif
 
   enddo
 
-  deallocate( per_face, per_twin )
+  deallocate( per_face, per_twin, proc_face )
 
   !---------------------------------------------------------------------------
   ! BOUNDARY FACES
@@ -918,8 +963,8 @@ subroutine compute_temperature_from_energy( formulation )
     endif
   enddo
 
-  tmin = minval( T(1:numCells) )
-  tmax = maxval( T(1:numCells) )
+  tmin = par_min( minval( T(1:numCells) ) )
+  tmax = par_max( maxval( T(1:numCells) ) )
   write(6,'(2x,es11.4,a,es11.4)') tmin,' <= Temperature <= ',tmax
 
 end subroutine compute_temperature_from_energy
@@ -1372,6 +1417,10 @@ function find_upwind_cell( ic, id ) result(iju)
 
   iju = 0
   cosmax = 0.7_dp
+
+  ! Process boundary (parallel run): one of the cells is a halo cell, which has no neighbours in this subdomain. The virtual
+  ! upwind node is used on both sides of the face, so that both subdomains compute the same face value.
+  if ( ic > numCells .or. id > numCells ) return
 
   dcd(1) = xc(ic)-xc(id); dcd(2) = yc(ic)-yc(id); dcd(3) = zc(ic)-zc(id)    ! direction D -> C
   ncd = sqrt( dcd(1)**2 + dcd(2)**2 + dcd(3)**2 )

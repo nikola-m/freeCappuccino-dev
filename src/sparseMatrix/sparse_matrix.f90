@@ -3,7 +3,8 @@ module sparse_matrix
 ! Module defining CSR (Compressed Sparse Row) sparse matrix data type.
 !
   use types
-  use geometry, only: numCells,numInnerFaces,owner,neighbour,numPeriodic,numBoundaries,bctype,nfaces,startFace,startFaceTwin
+  use geometry, only: numCells,numTotal,numInnerFaces,numBoundaryFaces,owner,neighbour,numPeriodic,numBoundaries,bctype, &
+                      nfaces,startFace,startFaceTwin,iBndValueStart
   use utils, only: csr_to_k, find_index_position, find_main_diag_element_positions, i4vec2_sort_a, i4vec_print, i4vec_print2
 
   ! Matrix in sparse format CSR(ia,ja,a) and COO(iacoo,ja,a)
@@ -16,6 +17,14 @@ module sparse_matrix
 
   integer, dimension(:), allocatable :: icell_jcell_csr_index !(i,j) matrix element transfered to a position in an array of length (1:nnz)
   integer, dimension(:), allocatable :: jcell_icell_csr_index !(j,i) matrix element transfered to a position in an array of length (1:nnz)
+
+  ! Parallel run (domain decomposition): the face of a 'process' patch couples the owner cell with the halo cell, which is
+  ! column numCells+k of the matrix (the boundary slot of the face, i.e. the position of the halo value in field arrays of
+  ! length numTotal). These matrix elements are the last in every row. kpro(iface-numInnerFaces) is the position of the
+  ! element of a process face in the array 'a' (0 for the other boundary faces); numProcFaces is their number.
+  ! Linear solvers exchange the halo values of the vector before multiplication with the matrix.
+  integer :: numProcFaces = 0
+  integer, dimension(:), allocatable :: kpro
 
   ! Coefficients resulting form fvm discretization:
   ! real(dp), dimension(:), allocatable :: res           ! Residual vector for linear solvers
@@ -101,7 +110,7 @@ subroutine create_CSR_matrix( quiet )
   integer :: i
   integer :: icell,ijp,ijn
   integer :: istart, iend
-  integer :: k,ib,iPer
+  integer :: k,ib,iPer,iface
 
   talk = .true.
   if( present(quiet) ) talk = .not. quiet
@@ -126,6 +135,13 @@ subroutine create_CSR_matrix( quiet )
   ! of the matrix, and we have numCells of them, since there is numCells linear equations
   ! in a system on numCells unknowns. Nikola
   nnz = 2*(numInnerFaces+numPeriodic) + numCells
+
+  ! Faces of the 'process' patches: one element in the row of the owner cell, in the column of the halo cell.
+  numProcFaces = 0
+  do ib=1,numBoundaries
+    if ( bctype(ib) == 'process' ) numProcFaces = numProcFaces + nfaces(ib)
+  enddo
+  nnz = nnz + numProcFaces
 
   if( talk ) then
     write ( *, '(a)' ) ' '
@@ -190,6 +206,17 @@ subroutine create_CSR_matrix( quiet )
 
     endif
 
+  enddo
+  ! Matrix elements resulting from faces on process boundaries: (owner cell, halo cell)
+
+  do ib=1,numBoundaries
+    if ( bctype(ib) == 'process' ) then
+      do i=1,nfaces(ib)
+        k = k + 1
+        iacoo(k) = owner( startFace(ib) + i )
+           ja(k) = iBndValueStart(ib) + i
+      enddo
+    endif
   enddo
 !
 !  > Lexically sort the ia, ja values.
@@ -261,9 +288,9 @@ subroutine create_CSR_matrix( quiet )
 !
 ! > The inverses of main diagonal elements for u,v and w momentum equations.
 !
-  allocate(apu(numCells) )
-  allocate(apv(numCells) ) 
-  allocate(apw(numCells) )
+  allocate(apu(numTotal) )   ! numTotal: halo slots hold the values of the neighbouring cells across process boundaries
+  allocate(apv(numTotal) ) 
+  allocate(apw(numTotal) )
 
   endif
 
@@ -292,6 +319,19 @@ subroutine create_CSR_matrix( quiet )
 
     ! Index of the (jcell,icell) matrix element:
     jcell_icell_csr_index(i) = csr_to_k( ijn, ijp, ia, ja ) 
+  enddo
+
+  ! Positions of the elements of the process faces
+  if( allocated(kpro) ) deallocate( kpro )
+  allocate( kpro(numBoundaryFaces) )
+  kpro = 0
+  do ib=1,numBoundaries
+    if ( bctype(ib) == 'process' ) then
+      do i=1,nfaces(ib)
+        iface = startFace(ib) + i
+        kpro(iface-numInnerFaces) = csr_to_k( owner(iface), iBndValueStart(ib)+i, ia, ja )
+      enddo
+    endif
   enddo
 
   ! Matrix elements resulting from connecting cells of the periodic boundaries

@@ -12,58 +12,8 @@ Face based data structure enables the use of cells of any shape.
 
 freeCappuccino is free both as a free coffee and as free speech.
 
-<pre>
-   __                _____                                 _               
-  / _|              / ____|                               (_)              
- | |_ _ __ ___  ___| |     __ _ _ __  _ __  _   _  ___ ___ _ _ __   ___    
- |  _| '__/ _ \/ _ \ |    / _` | '_ \| '_ \| | | |/ __/ __| | '_ \ / _ \   
- | | | | |  __/  __/ |___| (_| | |_) | |_) | |_| | (_| (__| | | | | (_) |  
- |_| |_|  \___|\___|\_____\__,_| .__/| .__/ \__,_|\___\___|_|_| |_|\___/   
-                               | |   | |                                   
-                               |_|   |_|                                   
- 
- 
-             MM          MMM
-            NMN.           MM
-           MMM..   OMM.    MMM.
-          .MMO.    MMM      MMM                         ...
-          MMM:     MMM      MMM                       .. .?DMD7..
-          MMM      MMM      MMM                      ..MMMMMMMMMMM~
-          MMM:     .M       MMM.                    .NMMMMMMMMMMMMMM
-          .MMM     .M.     .MMM.    ... .?MMMMM .. .MMMMMMMMMMMMMMMMM
-           MMM.    .M .    MMM. ....MMMMMMMMMMMM$..MMMMMM?     .7MMMMM.
-              MM.  M  M   MM  ..MMMMMMM~.. .MMMMM7MMMMMM.        7MMMMN
-                            =MMMMMM7..  ..MMM.MMMMMMMMM+         .MMMMM.
-                         DMMMMMD..  . . MMMM. .MMMMMMMM.        ..MMMMM.
-                    ..=MMMMMZ.     ...MMMM      MMMMMMMI.        .MMMM$.
-                    MMMMM8.   ..  .NMMMM..      :MMMMMMM         :MMMM.
-                 :MMMMM.......  ~MMMMN           MMMMMMMMO.      MMMM+
-             . ?MMMM:. ....  ,MMMMM              .MMMMMMMMM.    :MMMM.
-           ..IMMMM  .  .  =MMMMMI                ..MMMMMMMM.    MMMM=
-           .MMMM. .... DMMMMM?                     8MMMMM=     NMMMM
-          +MMM.   .~MMMMMM~                        .MMMM.     ,MMMM.
-         ~MM?.~MMMMMMM$                              MMMD    .MMMMM
-        .DMMMMMMM$                                   MMMM.  .MMMMM
-         .MMMM.                                      .MMMN..MMMMM,
-         ..MMMM.                                     .MMMM.MMMMMM
-           =MMMZ..   .=. ..         ..      =. ,:     .MMMMMMMMM
-           .MMMM~..  7  .MM.M   M   MM.    M.  ..  M  .MMMMMMMM+
-             MMMM....Z. .MM.M...M...MM..O:.  M . ~.M...ZMMMMMMM
-              MMMM,. ., :  ,:   :  :  :    .,  ,,  ,  . MMMMMMM
-               MMMM7. ..................................MMMMMM
-                MMMM8 ..................................MMMMMM
-                 NMMMM  ................................MMMMD
-                  7MMMM ............................... MMMM
-                    MMMMO............................. :MMM
-                     MMMMM..............................MMM
-                       MMMMM..........................MMMMM
-                        ZMMMMD.......................MMMMM
-                          MMMMMM.................. MMMMM
-                            MMMMMM. ............OMMMMMZ
-                              NMMMMM8.......=MMMMMMMI
-                                =MMMMMMMMMMMMMMMMM
-                                   NMMMMMMMMMM
-</pre>
+
+![freeCappuccino logo](doc/freeCappuccino-logo.png)
 
 
 Introduction
@@ -80,25 +30,27 @@ Code also provides a utility for converting meshes made for SU2, in .su2 format 
 
 This way we encourage collaboration among people using other open-source CFD codes!
 
-Discretized equations are written in CSR (Compressed Sparse Row) format, which allows easy interface with many linear solver libraries, such as [LIS](http://www.ssisc.org/lis/). Also, one can use linear solvers provided in the code such as, Incomplete Cholesky Conjugate Gradient (ICCG), ILU(0) preconditioned Bi-Conjugate Gradient Stabilised method for non-symmetric systems, etc.
+Discretized equations are written in CSR (Compressed Sparse Row) format, which allows easy interface with many linear solver libraries, such as [LIS](http://www.ssisc.org/lis/). Also, one can use linear solvers provided in the code such as, Incomplete Cholesky Conjugate Gradient (ICCG), ILU(0) preconditioned Bi-Conjugate Gradient Stabilised method for non-symmetric systems, AMG-FGMRES, etc.
 
 Requirements
 -----------------
-The code is written in modern fortran, so you will need fortran compiler (e.g. gfortran). Code uses _LAPACK_ in one routine, the default is to require _LAPACK_ but there is an option to build the code without it. Code may be built to use external library for solution of sparse linear systems [LIS](http://www.ssisc.org/lis/) or be used without it, just using built in linear solvers. See below the instruction on how to configure LIS.
+The code is written in modern fortran, so you will need fortran compiler (e.g. gfortran). Code uses _LAPACK_ in one routine, the default is not to require it. Code may be built to use external library for solution of sparse linear systems [LIS](http://www.ssisc.org/lis/) or be used without it, just using built in linear solvers. See below the instruction on how to configure LIS.
 
 Getting started
 -----------------
 Clone the git repository or download the zip archive of the most recent source, compile and build the code, and checkout the examples such as the lid-driven cavity, von Karman vortices behind a cylinder, Pitz-Daily backward facing step, MHD flow in a channel, and many more to come.
 
-To compile the code just run _make_ from the root directory of freeCappuccino. The binary file _cappuccino_ will be created in _/bin_ directory. Don't forget to make _bin_ directory first. So the sequence is:
+To compile the code just run _make_ from the root directory of freeCappuccino.
 ```
-mkdir bin
 make
 ```
+The binary file _cappuccino_ will be created in _/bin_ directory.
 It is not bad idea to update your $PATH environment variable to point to _bin/_ directory where all executables will be stored. In Linux one could add following line to the _.bashrc_ file
 ```
 export PATH=$PATH:/path/to/where/it/is/freeCappuccino-dev/bin
 ```
+
+Parallel version: `./Allmake` also builds `bin/cappuccino-mpi` (if `mpif90` is available), made from the same sources compiled with `-DUSE_MPI`. Decompose the case with `decomposeMesh N [metis|rib|rcb]` and run `mpirun -np N cappuccino-mpi input.nml monitor restart`. See `doc/parallel_cappuccino.md` for what is supported in parallel.
 
 To create some utility programs, go to specific folder and run 'make' there. For example
 ```
@@ -106,14 +58,6 @@ cd utilities/su2ToCappuccino/
 make
 ```
 The binary for 'su2ToCappuccino' will be created in 'freeCappuccino-dev/bin' folder.
-
-If you want to use LIS library to access external linear algera solvers and preconditioners such as Smoothed Agglomeration Algebraic Multigrid, you need to download and install [LIS](http://www.ssisc.org/lis/) before building freeCappuccino. The process is described in LIS user's manual. To configure it the following switches are recommended, after which you proceed with building and installing the library:
-```
-./configure --enable-omp --enable-f90 --enable-saamg
-make
-make check
-make install
-```
 
 Workflow
 -----------------

@@ -15,6 +15,16 @@
 # Make 'cappuccino' CFD solver:
 make execut=bin/cappuccino makefile_dir=src/cappuccino BUILD_DIR=build BIN_DIR=bin
 #
+# ... and the MPI parallel version bin/cappuccino-mpi (domain decomposition with decomposeMesh, SPMD, same sources
+# compiled with -DUSE_MPI), if an MPI Fortran compiler wrapper is available. Run it as
+#   decomposeMesh N ; mpirun -np N cappuccino-mpi input.nml monitor restart
+if command -v mpif90 > /dev/null 2>&1; then
+  make execut=bin/cappuccino-mpi makefile_dir=src/cappuccino BUILD_DIR=build-mpi BIN_DIR=bin \
+       FC=mpif90 FPPFLAGS=-DUSE_MPI
+else
+  echo "Allmake: mpif90 not found - the MPI version bin/cappuccino-mpi is not built"
+fi
+#
 # Make Field Operations test:
 #make execut=test/testFieldOperations/testFieldOperations makefile_dir=test/testFieldOperations LDFLAGS=-O2\ -cpp -Wall -DLAPACK LDLIBS=-llapack
 

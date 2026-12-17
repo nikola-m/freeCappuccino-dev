@@ -76,7 +76,7 @@ function face_value(ijp,ijn,xf,yf,zf,lambda,u,dUdxi,scheme) result(vf)
   integer :: ijp, ijn
   real(dp) :: xf, yf, zf,lambda
   real(dp), dimension(numTotal) :: u
-  real(dp), dimension(3,numCells) :: dUdxi
+  real(dp), dimension(3,numTotal) :: dUdxi
   character(len=30), intent(in) :: scheme
 
 
@@ -190,7 +190,7 @@ function face_value_cds_corrected(ijp,ijn, xf, yf, zf, lambda, fi, dfidxi) resul
   integer :: ijp, ijn
   real(dp) :: xf, yf, zf, lambda
   real(dp), dimension(numTotal) :: fi
-  real(dp), dimension(3,numCells) :: dfidxi
+  real(dp), dimension(3,numTotal) :: dfidxi
 
   ! Locals
   real(dp) :: fxn,fxp,xi,yi,zi,dfixi,dfiyi,dfizi
@@ -251,7 +251,7 @@ function face_value_central(inp,inn, xf, yf, zf, fi, gradfi) result(vf)
   integer :: inp, inn
   real(dp) :: xf, yf, zf
   real(dp), dimension(numTotal) :: fi
-  real(dp), dimension(3,numCells) :: gradfi
+  real(dp), dimension(3,numTotal) :: gradfi
 
   ! Locals
   real(dp) :: gradfidr
@@ -344,7 +344,7 @@ function face_value_2nd_upwind(inp, xf, yf, zf, fi, gradfi) result(vf)
   integer :: inp
   real(dp) :: xf, yf, zf
   real(dp), dimension(numTotal) :: fi
-  real(dp), dimension(3,numCells) :: gradfi
+  real(dp), dimension(3,numTotal) :: gradfi
 
   ! Locals
   real(dp) :: gradfidr
@@ -391,7 +391,7 @@ function face_value_kappa(inp,inn, xf, yf, zf, fi, gradfi) result(vf)
   integer :: inp, inn
   real(dp) :: xf, yf, zf
   real(dp), dimension(numTotal) :: fi
-  real(dp), dimension(3,numCells) :: gradfi
+  real(dp), dimension(3,numTotal) :: gradfi
 
   ! Locals
   real(dp) :: gradfidr_2nd_upwind,gradfidr_central,vf_2nd_upwind,vf_central
@@ -447,7 +447,7 @@ end function
 !   integer :: inp, inn
 !   real(dp) :: lambda
 !   real(dp), dimension(numTotal) :: fi
-!   real(dp), dimension(3,numCells) :: gradfi
+!   real(dp), dimension(3,numTotal) :: gradfi
 
 !   ! Local variables
 !   real(dp) :: xpn,ypn,zpn,dpn,gradP,gradN
@@ -535,7 +535,7 @@ function face_value_flux_limiter(ijp, ijn, lambda, u, dUdxi, scheme) result(vf)
   integer :: ijn, ijp
   real(dp) :: lambda
   real(dp), dimension(numTotal) :: u
-  real(dp), dimension(3,numCells) :: dUdxi
+  real(dp), dimension(3,numTotal) :: dUdxi
   character(len=30), intent(in) :: scheme
 
   ! Locals

@@ -5,11 +5,12 @@ subroutine continuityErrors
 !
   use types
   use parameters, only: resor
-  use geometry, only: numInnerFaces, owner, neighbour, numBoundaries, bctype, nfaces, startFace, startFaceTwin
+  use geometry, only: numCells, numInnerFaces, owner, neighbour, numBoundaries, bctype, nfaces, startFace, startFaceTwin
   use sparse_matrix, only: su,apu
   use variables, only: flmass
   use fieldManipulation, only: volumeWeightedAverage
   use moving_mesh, only: DynamicMesh, mm_pressure_source
+  use mpi_module, only: par_sum
 
   implicit none
 
@@ -69,8 +70,9 @@ subroutine continuityErrors
 
       enddo
 
-    elseif ( bctype(ib) == 'pressure' ) then
+    elseif ( bctype(ib) == 'pressure' .or. bctype(ib) == 'process' ) then
 
+      ! Pressure boundary, or process boundary (parallel run: flux leaving the subdomain, the neighbour counts it with the opposite sign)
       do i=1,nfaces(ib)
 
         iface = startFace(ib) + i
@@ -87,10 +89,10 @@ subroutine continuityErrors
   ! Moving mesh: fluxes are relative to the moving grid, add the volume change of the cells.
   if( DynamicMesh ) call mm_pressure_source( su )
 
-  sumLocalContErr = volumeWeightedAverage( abs(su*apu) )
+  sumLocalContErr = volumeWeightedAverage( abs(su*apu(1:numCells)) )
 
   ! Global mass conservation
-  globalContErr = sum( su )
+  globalContErr = par_sum( sum( su ) )
 
   cumulativeContErr = cumulativeContErr + globalContErr
 

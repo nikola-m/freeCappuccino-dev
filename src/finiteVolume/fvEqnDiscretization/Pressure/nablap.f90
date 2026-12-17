@@ -25,6 +25,7 @@ subroutine gradp_and_sources(p, correction)
   use variables, only: dPdxi
   use sparse_matrix, only: su,sv,sw,apu
   use porous_media, only: porous, por_face_pressure, por_bnd_pressure
+  use mpi_module, only: isproc, fine_halo, halo_exchange
 
   implicit none
 
@@ -38,6 +39,7 @@ subroutine gradp_and_sources(p, correction)
   real(dp) :: pf
   real(dp) :: volr
   real(dp) :: wpn, cpf
+  real(dp) :: pb
   logical :: corr
 
   corr = .false.
@@ -50,6 +52,12 @@ subroutine gradp_and_sources(p, correction)
   su = 0.0_dp
   sv = 0.0_dp
   sw = 0.0_dp  
+
+  ! Parallel run: pressure and diagonal coefficients in halo cells (process faces are interpolated like inner faces)
+  if ( fine_halo%n > 0 ) then
+    call halo_exchange( fine_halo, p )
+    call halo_exchange( fine_halo, apu )
+  endif
 
 
   ! Accumulate  sum(-pf*Sf.x), sum(-pf*Sf.y), and sum(-pf*Sf.x) in source vectors su, sv, and sw.
@@ -192,9 +200,12 @@ subroutine gradp_and_sources(p, correction)
       ijp = owner(iface)
       ijb = numCells + i
     
-      dpdxi(1,ijp) = dpdxi(1,ijp) + p(ijb)*arx(iface)
-      dpdxi(2,ijp) = dpdxi(2,ijp) + p(ijb)*ary(iface)
-      dpdxi(3,ijp) = dpdxi(3,ijp) + p(ijb)*arz(iface)
+      pb = p(ijb)
+      if ( isproc(i) ) pb = process_face_pressure( p, ijp, ijb, iface, corr )
+
+      dpdxi(1,ijp) = dpdxi(1,ijp) + pb*arx(iface)
+      dpdxi(2,ijp) = dpdxi(2,ijp) + pb*ary(iface)
+      dpdxi(3,ijp) = dpdxi(3,ijp) + pb*arz(iface)
 
     enddo
 
@@ -203,6 +214,9 @@ subroutine gradp_and_sources(p, correction)
       volr = 1.0_dp/vol(ijp)
       dpdxi(:,ijp) = dpdxi(:,ijp)*volr
     enddo
+
+    ! Parallel run: pressure gradient in halo cells
+    if ( fine_halo%n > 0 ) call halo_exchange( fine_halo, dpdxi )
 
   end do
 
@@ -217,15 +231,48 @@ subroutine gradp_and_sources(p, correction)
     ijp = owner(iface)
     ijb = numCells + i
   
-    su(ijp) = su(ijp) - p(ijb)*arx(iface)
-    sv(ijp) = sv(ijp) - p(ijb)*ary(iface)
-    sw(ijp) = sw(ijp) - p(ijb)*arz(iface)
+    pb = p(ijb)
+    if ( isproc(i) ) pb = process_face_pressure( p, ijp, ijb, iface, corr )
+
+    su(ijp) = su(ijp) - pb*arx(iface)
+    sv(ijp) = sv(ijp) - pb*ary(iface)
+    sw(ijp) = sw(ijp) - pb*arz(iface)
 
   enddo
 
 
 
 end subroutine
+
+
+real(dp) function process_face_pressure( p, ijp, ijn, iface, corr )
+!
+! Face value of the pressure at a process face (parallel run): interpolation between the owner cell and the halo cell
+! like on an inner face, the same scheme in the neighbouring subdomain gives the same value.
+!
+  use geometry, only: numTotal, facint
+  use parameters, only: small
+  use sparse_matrix, only: apu
+  use porous_media, only: porous, por_face_pressure
+  implicit none
+  real(dp), dimension(numTotal), intent(in) :: p
+  integer, intent(in) :: ijp, ijn, iface
+  logical, intent(in) :: corr
+  real(dp) :: wpn, cpf
+
+  if ( pscheme == 'weighted' ) then
+    process_face_pressure = ( p(ijp)*apu(ijp) + p(ijn)*apu(ijn) ) / ( apu(ijp) + apu(ijn) + small )
+  else
+    process_face_pressure = face_value_cds( ijp, ijn, facint(iface), p )
+  endif
+
+  ! Porous zones: body force weighted face pressure at faces between the zones (same as on inner faces)
+  if ( porous ) then
+    if ( por_face_pressure( ijp, ijn, iface, wpn, cpf ) ) &
+      process_face_pressure = (1.0_dp-wpn)*p(ijp) + wpn*p(ijn) + merge(0.0_dp, cpf, corr)
+  endif
+
+end function
 
 
 end module

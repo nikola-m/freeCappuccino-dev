@@ -39,7 +39,7 @@ subroutine calc_statistics
 
 
   ! Skip spin-up period
-  if ( itime - itimes + 1 <= stats_start ) return
+  if ( n_sample == 0 .and. itime - itimes + 1 <= stats_start ) return
 
   if ( .not. allocated(vis_aver) ) then
     allocate( vis_aver(numCells), tem_aver(numCells) )
@@ -96,4 +96,95 @@ subroutine calc_statistics
 end subroutine
 
                                              
+
+!***********************************************************************
+!
+subroutine write_statistics
+!
+!***********************************************************************
+!
+!  Writes the running means and (co)variance sums of the time averaged statistics to the file 'statistics.restart'
+!  (of the process: in a parallel run in its processor<N> directory, the arrays are cell based).
+!
+  use types
+  use parameters, only: lturb, ltransient
+  use geometry, only: numCells
+
+  implicit none
+
+  integer :: iu, hasturb, hasvis
+
+  if( .not. ltransient .or. .not. allocated(u_aver) ) return
+
+  hasturb = 0
+  hasvis = 0
+  if( lturb .and. allocated(uu_aver) ) hasturb = 1
+  if( allocated(vis_aver) ) hasvis = 1
+
+  open( newunit=iu, file='statistics.restart', form='unformatted', access='stream', status='replace' )
+  write(iu) numCells, n_sample, hasturb, hasvis
+  write(iu) u_aver(1:numCells), v_aver(1:numCells), w_aver(1:numCells)
+  if( hasturb == 1 ) write(iu) uu_aver(1:numCells), vv_aver(1:numCells), ww_aver(1:numCells), &
+                               uv_aver(1:numCells), uw_aver(1:numCells), vw_aver(1:numCells), te_aver(1:numCells)
+  if( hasvis == 1 ) write(iu) vis_aver(1:numCells), tem_aver(1:numCells)
+  close( iu )
+
+end subroutine
+
+
+!***********************************************************************
+!
+subroutine read_statistics
+!
+!***********************************************************************
+!
+!  Continues the time averaging of a restarted run from the file 'statistics.restart' (if it exists and was written for the
+!  same mesh); otherwise the averaging starts from zero.
+!
+  use types
+  use parameters, only: lturb, ltransient
+  use geometry, only: numCells
+
+  implicit none
+
+  integer :: iu, nc, hasturb, hasvis
+  logical :: ex
+
+  if( .not. ltransient .or. .not. allocated(u_aver) ) return
+
+  inquire( file='statistics.restart', exist=ex )
+  if( .not. ex ) then
+    write(6,'(a)') '  Time averaged statistics: no file statistics.restart, the averaging starts from zero.'
+    return
+  endif
+
+  open( newunit=iu, file='statistics.restart', form='unformatted', access='stream', status='old' )
+  read(iu) nc, n_sample, hasturb, hasvis
+  if( nc /= numCells ) then
+    write(6,'(a)') '  Time averaged statistics: statistics.restart is for another mesh, the averaging starts from zero.'
+    n_sample = 0
+    close( iu )
+    return
+  endif
+  read(iu) u_aver(1:numCells), v_aver(1:numCells), w_aver(1:numCells)
+  if( hasturb == 1 .and. lturb .and. allocated(uu_aver) ) then
+    read(iu) uu_aver(1:numCells), vv_aver(1:numCells), ww_aver(1:numCells), &
+             uv_aver(1:numCells), uw_aver(1:numCells), vw_aver(1:numCells), te_aver(1:numCells)
+  elseif( hasturb == 1 ) then
+    close( iu )
+    return
+  endif
+  if( hasvis == 1 ) then
+    if( .not. allocated(vis_aver) ) then
+      allocate( vis_aver(numCells), tem_aver(numCells) )
+    endif
+    read(iu) vis_aver(1:numCells), tem_aver(1:numCells)
+  endif
+  close( iu )
+
+  write(6,'(a,i0,a)') '  Time averaged statistics continue from ', n_sample, ' samples.'
+
+end subroutine
+
+
 end module statistics

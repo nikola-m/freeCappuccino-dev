@@ -104,6 +104,8 @@ module porous_media
   use types
   use parameters
   use geometry
+  use mpi_module, only: parallel, myid, abort_run, par_sum, par_min, par_max, halo_exchange, fine_halo, case_dir, &
+                        local_cell, numCellsGlobal
 
   implicit none
 
@@ -222,10 +224,12 @@ subroutine por_init
   real(dp) :: ax(3), cv(3), s, r, Kr, C2r, hz, tz
   character(len=256) :: line
   logical :: ex
+  real(dp), allocatable :: zr(:)
 
   if ( por_nzones < 1 .or. por_nzones > POR_MAXZ ) call por_error('por_nzones must be in 1..8')
 
-  allocate( por_zone(numCells), por_R(6,numCells), por_Sx(3,numCells), por_n(3,numCells), por_storage(numCells) )
+  ! Zone, resistance tensor and force are also needed in the halo cells (neighbours of the process faces): numTotal
+  allocate( por_zone(numTotal), por_R(6,numTotal), por_Sx(3,numTotal), por_n(3,numCells), por_storage(numCells) )
   allocate( por_un(numCells), por_Rn(numCells), por_dpw(numCells), por_Vh(numCells), por_Reh(numCells) )
   allocate( por_tauh(numCells), por_gamh(numCells), por_beta(numCells), por_md(numCells), por_out(numTotal,POR_NOUT) )
   por_zone = 0;  por_R = 0.0_dp;  por_Sx = 0.0_dp;  por_n = 0.0_dp;  por_storage = 1.0_dp
@@ -262,9 +266,10 @@ subroutine por_init
       enddo
 
     case('file')
-      inquire( file=trim(por_file(iz)), exist=ex )
+      ! The file lists the (case-global) cell indices; in a parallel run it is read from the case directory
+      inquire( file=trim(case_dir)//trim(por_file(iz)), exist=ex )
       if ( .not. ex ) call por_error('zone file '//trim(por_file(iz))//' not found')
-      open( newunit=iu, file=trim(por_file(iz)), status='old' )
+      open( newunit=iu, file=trim(case_dir)//trim(por_file(iz)), status='old' )
       do
         read( iu, '(a)', iostat=ios ) line
         if ( ios /= 0 ) exit
@@ -272,8 +277,9 @@ subroutine por_init
         if ( len_trim(line) == 0 .or. line(1:1) == '#' ) cycle
         read( line, *, iostat=ios ) ic
         if ( ios /= 0 ) cycle
-        if ( ic < 1 .or. ic > numCells ) call por_error('cell index out of range in '//trim(por_file(iz)))
-        por_zone(ic) = iz
+        if ( ic < 1 .or. ic > max( numCells, numCellsGlobal ) ) call por_error('cell index out of range in '//trim(por_file(iz)))
+        ic = local_cell( ic )
+        if ( ic > 0 ) por_zone(ic) = iz
       enddo
       close(iu)
 
@@ -339,6 +345,19 @@ subroutine por_init
     por_md(inp) = max( por_md0(iz), 0.0_dp )
   enddo
 
+  ! Parallel run: zone of the halo cells (integer field exchanged as real) and global zone statistics
+  if ( fine_halo%n > 0 ) then
+    allocate( zr(numTotal) )
+    zr = real( por_zone, dp )
+    call halo_exchange( fine_halo, zr )
+    por_zone = nint( zr )
+    deallocate( zr )
+  endif
+  do iz=1,por_nzones
+    ncz(iz) = par_sum( ncz(iz) )
+    zone_vol(iz) = par_sum( zone_vol(iz) )
+  enddo
+
   if ( lread ) then
     call por_read_restart
     call por_update            ! rates of the restart state for the first update of the fouling state
@@ -377,10 +396,13 @@ subroutine por_init
   write(6,'(a)') ' '
 
   ! History file
-  if ( lread ) then
-    open( newunit=hist_unit, file='porous_history.dat', status='unknown', position='append' )
+  ! The history is written by the process 0 only (global values), into the case directory
+  if ( myid /= 0 ) then
+    hist_unit = -1
+  elseif ( lread ) then
+    open( newunit=hist_unit, file=trim(case_dir)//'porous_history.dat', status='unknown', position='append' )
   else
-    open( newunit=hist_unit, file='porous_history.dat', status='replace' )
+    open( newunit=hist_unit, file=trim(case_dir)//'porous_history.dat', status='replace' )
     write(hist_unit,'(a)', advance='no') '# itime time'
     do iz=1,por_nzones
       write(hist_unit,'(5(1x,a,i0))',advance='no') 'Q_z',iz,'dpw_z',iz,'Remax_z',iz,'taumax_z',iz,'beta_z',iz
@@ -400,7 +422,7 @@ subroutine por_error( msg )
   character(len=*), intent(in) :: msg
   write(*,'(2a)') ' *** Porous media: ', trim(msg)
   write(6,'(2a)') ' *** Porous media: ', trim(msg)
-  stop
+  call abort_run( 'porous media: '//trim(msg) )
 end subroutine
 
 
@@ -434,9 +456,9 @@ subroutine read_tau_table( iz )
   logical :: ex
   real(dp) :: re(1000), ts(1000)
 
-  inquire( file=trim(por_tauTable(iz)), exist=ex )
+  inquire( file=trim(case_dir)//trim(por_tauTable(iz)), exist=ex )
   if ( .not. ex ) call por_error('tau* table '//trim(por_tauTable(iz))//' not found')
-  open( newunit=iu, file=trim(por_tauTable(iz)), status='old' )
+  open( newunit=iu, file=trim(case_dir)//trim(por_tauTable(iz)), status='old' )
   n = 0
   do
     read( iu, '(a)', iostat=ios ) line
@@ -582,6 +604,12 @@ subroutine por_update
     endif
 
   enddo
+
+  ! Parallel run: resistance and force in the halo cells (used by the face assembly on the process faces)
+  if ( fine_halo%n > 0 ) then
+    call halo_exchange( fine_halo, por_R )
+    call halo_exchange( fine_halo, por_Sx )
+  endif
 
 end subroutine
 
@@ -900,7 +928,7 @@ function por_bnd_offset( ib, iface, ijp, off ) result( isporous )
   if ( .not. porous ) return
   if ( .not. por_bfw ) return
   if ( por_zone(ijp) == 0 ) return
-  if ( bctype(ib) == 'pressure' .or. bctype(ib) == 'periodic' .or. bctype(ib) == 'empty' ) return
+  if ( bctype(ib) == 'pressure' .or. bctype(ib) == 'periodic' .or. bctype(ib) == 'empty' .or. bctype(ib) == 'process' ) return
   isporous = .true.
 
   are = sqrt( arx(iface)**2 + ary(iface)**2 + arz(iface)**2 )
@@ -1018,10 +1046,15 @@ subroutine por_monitor( force )
     bet(iz) = bet(iz) + por_beta(inp)*vol(inp)
   enddo
 
-  write(hist_unit,'(i8,es16.8)',advance='no') itime, time
+  ! Global zone values
+  Q = par_sum( Q );  dpq = par_sum( dpq );  qw = par_sum( qw );  bet = par_sum( bet )
+  do iz=1,por_nzones
+    remax(iz) = par_max( remax(iz) );  tmax(iz) = par_max( tmax(iz) )
+  enddo
+  if ( myid == 0 ) write(hist_unit,'(i8,es16.8)',advance='no') itime, time
   do iz=1,por_nzones
     if ( por_h(iz) > 0.0_dp ) Q(iz) = Q(iz)/por_h(iz)
-    write(hist_unit,'(5es16.8)',advance='no') Q(iz), dpq(iz)/max(qw(iz),1.0e-300_dp), remax(iz), tmax(iz), &
+    if ( myid == 0 ) write(hist_unit,'(5es16.8)',advance='no') Q(iz), dpq(iz)/max(qw(iz),1.0e-300_dp), remax(iz), tmax(iz), &
                                                bet(iz)/max(zone_vol(iz),1.0e-300_dp)
   enddo
 
@@ -1043,11 +1076,15 @@ subroutine por_monitor( force )
       if ( por_withCon ) cm = cm + con(ijb)*abs(flmass(iface))
       wm = wm + abs(flmass(iface))
     enddo
+    md = par_sum( md ); qv = par_sum( qv ); pa = par_sum( pa ); aa = par_sum( aa ); pm = par_sum( pm )
+    p0m = par_sum( p0m ); cm = par_sum( cm ); wm = par_sum( wm )
     wm = max( wm, 1.0e-300_dp )
-    write(hist_unit,'(6es16.8)',advance='no') md, qv, pa/max(aa,1.0e-300_dp), pm/wm, p0m/wm, cm/wm
+    if ( myid == 0 ) write(hist_unit,'(6es16.8)',advance='no') md, qv, pa/max(aa,1.0e-300_dp), pm/wm, p0m/wm, cm/wm
   enddo
-  write(hist_unit,*)
-  flush(hist_unit)
+  if ( myid == 0 ) then
+    write(hist_unit,*)
+    flush(hist_unit)
+  endif
 
 end subroutine
 
@@ -1085,6 +1122,7 @@ subroutine por_write_profiles
       s = dot_product( cv, ax )
       smin = min( smin, s ); smax = max( smax, s )
     enddo
+    smin = par_min( smin );  smax = par_max( smax )
     if ( smax < smin ) cycle
     ds = max( (smax-smin)/nb, small )
     smax = smin + nb*ds
@@ -1110,7 +1148,14 @@ subroutine por_write_profiles
       acc(11,ib) = acc(11,ib) + 1.0_dp
     enddo
 
-    open( newunit=iu, file='porous_profile_'//trim(por_name(iz))//'.dat', status='replace' )
+    do k=0,NQ
+      acc(k,:) = par_sum( acc(k,:) )
+    enddo
+    if ( myid /= 0 ) then
+      deallocate( acc )
+      cycle
+    endif
+    open( newunit=iu, file=trim(case_dir)//'porous_profile_'//trim(por_name(iz))//'.dat', status='replace' )
     write(iu,'(a,i0,a,es16.8)') '# porous zone ', iz, ' '//trim(por_name(iz))//', time ', time
     write(iu,'(a,3es14.6)') '# axis direction ', ax
     write(iu,'(a)') '# s[m] V[m3] q[m2/s] un[m/s] dpw[Pa] Vh[m/s] Reh[-] tauh[Pa] gamh[1/s] beta[-] md[kg/m2] C ncells'
@@ -1140,7 +1185,7 @@ subroutine por_prepare_output
   integer :: k, i, ib, iface
 
   por_out = 0.0_dp
-  por_out(1:numCells,1) = real( por_zone, dp )
+  por_out(1:numCells,1) = real( por_zone(1:numCells), dp )
   por_out(1:numCells,2) = por_un
   por_out(1:numCells,3) = por_dpw
   por_out(1:numCells,4) = por_Vh

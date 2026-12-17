@@ -21,3 +21,4 @@ src/linearSolvers
 src/io
 src/mesh
 src/misc
+src/mpi

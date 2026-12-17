@@ -19,6 +19,7 @@ module sigmaSGS
   use types
   use parameters
   use geometry
+  use mpi_module, only: par_min, par_max
   use variables, only: u,v,w,den,vis,visw
   use TurbModelData, only: TurbModel
   implicit none
@@ -182,8 +183,8 @@ subroutine modify_viscosity_sigma_sgs
 
   write(*,*) " Updated effective viscosity - Sigma SGS model."
 
-  rmin = minval(vis/viscos)
-  rmax = maxval(vis/viscos)
+  rmin = par_min( minval(vis/viscos) )
+  rmax = par_max( maxval(vis/viscos) )
  
   write(*,'(2x,es11.4,a,es11.4)') rmin,' <= Viscosity ratio <= ',rmax
 

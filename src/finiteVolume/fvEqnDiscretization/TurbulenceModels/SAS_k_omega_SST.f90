@@ -30,6 +30,7 @@ module SAS_k_omega_SST
   use types
   use parameters
   use geometry
+  use mpi_module, only: par_sum, par_max
   use variables
   use gradients
   use k_omega_SST, only: sst_blending, sst_production, sst_solve, modify_mu_eff, sstc, sst_bettast, sst_cmu25
@@ -60,7 +61,7 @@ subroutine modify_viscosity_SAS_k_omega_sst
 
   if ( .not. allocated(qsas) ) then
     allocate( qsas(numCells), delta(numCells), phic(numTotal), gtmp(3,numTotal), lapU(3,numCells) )
-    delta = vol**(1.0_dp/3.0_dp)
+    delta = vol(1:numCells)**(1.0_dp/3.0_dp)
     write(*,'(a)') ' '
     write(*,'(a)') '  **Allocated SAS work arrays.'
     write(*,'(a)') ' '
@@ -123,7 +124,8 @@ subroutine sas_source
 
   ncalls = ncalls + 1
   if ( mod(ncalls,50) == 1 ) &
-    write(*,'(a,es10.3,a,f6.2,a)') '  SAS: max Q_SAS = ',maxval(qsas),'  active cells = ',100.0_dp*count(qsas>0.0_dp)/numCells,' %'
+    write(*,'(a,es10.3,a,f6.2,a)') '  SAS: max Q_SAS = ',par_max(maxval(qsas)),'  active cells = ', &
+      100.0_dp*par_sum(count(qsas>0.0_dp))/par_sum(numCells),' %'
 
 end subroutine
 

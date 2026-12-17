@@ -21,6 +21,7 @@ module CA_k_omega_SST
   use types
   use parameters
   use geometry
+  use mpi_module, only: par_sum, par_max
   use variables
   use gradients
   use k_omega_SST, only: sst_blending, sst_production, sst_solve, sst_f1, sst_max_edge_length, modify_mu_eff, sstc, &
@@ -73,8 +74,9 @@ end subroutine
 subroutine ca_report
   implicit none
   if ( mod(ncalls,50) == 1 ) &
-    write(*,'(a,f9.2,a,f9.2)') '  Eddy viscosity ratio mu_t/mu: mean ', sum(vis(1:numCells)/viscos-1.0_dp)/numCells, &
-                               '  max ', maxval(vis(1:numCells))/viscos-1.0_dp
+    write(*,'(a,f9.2,a,f9.2)') '  Eddy viscosity ratio mu_t/mu: mean ', &
+                               par_sum(sum(vis(1:numCells)/viscos-1.0_dp))/par_sum(numCells), &
+                               '  max ', par_max(maxval(vis(1:numCells)))/viscos-1.0_dp
 end subroutine
 
 
@@ -124,7 +126,7 @@ subroutine modify_viscosity_CA_SAS_k_omega_sst
 
   if ( .not. allocated(qsas) ) then
     allocate( qsas(numCells), delta(numCells) )
-    delta = vol**(1.0_dp/3.0_dp)
+    delta = vol(1:numCells)**(1.0_dp/3.0_dp)
   endif
 
   call sst_blending       ! also gives grad(k), grad(omega)

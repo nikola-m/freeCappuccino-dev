@@ -105,7 +105,7 @@ subroutine wall_distance_poisson
   ! faces is taken out of the matrix again here.
   do ib=1,numBoundaries
 
-    if ( bctype(ib) == 'wall' ) cycle
+    if ( bctype(ib) == 'wall' .or. bctype(ib) == 'process' ) cycle
 
     do i=1,nfaces(ib)
 
@@ -133,8 +133,8 @@ subroutine wall_distance_poisson
 
   do ib=1,numBoundaries
 
-    if ( bctype(ib) /= 'wall' ) then
-    ! All other boundary faces besides wall which has to be zero.
+    if ( bctype(ib) /= 'wall' .and. bctype(ib) /= 'process' ) then
+    ! All other boundary faces besides wall which has to be zero (process faces keep the halo cell values).
 
       do i=1,nfaces(ib)
 
@@ -154,8 +154,9 @@ subroutine wall_distance_poisson
   call grad_gauss(phi,dPdxi)
 
   ! Wall distance computation from Poisson eq. solution stored in pp:
-  wallDistance = -sqrt(  dPdxi(1,:)*dPdxi(1,:)+dPdxi(2,:)*dPdxi(2,:)+dPdxi(3,:)*dPdxi(3,:) ) + &
-                  sqrt(  dPdxi(1,:)*dPdxi(1,:)+dPdxi(2,:)*dPdxi(2,:)+dPdxi(3,:)*dPdxi(3,:) + 2*phi(1:numCells) )
+  wallDistance(1:numCells) = &
+       -sqrt(  dPdxi(1,1:numCells)**2+dPdxi(2,1:numCells)**2+dPdxi(3,1:numCells)**2 ) + &
+        sqrt(  dPdxi(1,1:numCells)**2+dPdxi(2,1:numCells)**2+dPdxi(3,1:numCells)**2 + 2*phi(1:numCells) )
 
 
   deallocate(phi,dPdxi,mu,q)

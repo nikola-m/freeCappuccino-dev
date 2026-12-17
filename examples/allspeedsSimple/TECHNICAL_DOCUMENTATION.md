@@ -109,7 +109,9 @@ although continuity is satisfied exactly each iteration (checked via the mass-fl
 Nothing else: `velocity.f90`, `pressure.f90`, `block_amg.f90`, energy module untouched. With `ASIMPLE = F` the run is as before.
 
 ## 9. Limitations and open points
-* Periodic boundaries, Crank-Nicolson, BDF3 with `compressible`: stop with a message.
+* Crank-Nicolson, BDF3 with `compressible`: stop with a message.
+* Periodic boundaries are translational only. A steady compressible run in a closed (fully periodic/walled) domain has no
+  boundary which sets the pressure level: use `asimple_pseudoCFL > 0` or a transient run.
 * Steady NACA M 0.5 on the C-grid (`input-asimple-st.nml`): Cd 0.057-0.060 for several settings but the momentum residual stalls at ~1e-2 (the existing coupled solver has the same
   plateau on this mesh, see `examples/coupledPU`); use the dual-time input. Pseudo CFL 30 with urfP 0.5, urfU 0.5 gave a wrong solution (Mach 0.87).
 * Fixed-velocity compressible inlet only robust at low Mach number (M_in = 0.2 works, 0.3 diverges, as for the coupled solver); use `stagnation`, `totalpressure` or `massflow` inlets. Transonic and supersonic flow: bump channel M = 0.5, 0.85, 1.4 (README);

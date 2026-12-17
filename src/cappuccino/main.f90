@@ -62,7 +62,7 @@ program cappuccino
   use types
   use parameters
   use geometry
-  use ami, only: ami_setup, ami_changed
+  use ami, only: ami_setup, ami_changed, ami_map, ami_slide, ami_find_zone_par
   use variables
   use fieldManipulation
   use sparse_matrix
@@ -84,6 +84,8 @@ program cappuccino
   use simple_allspeeds, only: asimple, calc_simple_allspeeds
   use timescale
   use utils, only: show_logo, say_goodbye
+  use mpi_module, only: parallel_start, parallel_stop, parallel, myid, nproc, case_dir, setup_process_connectivity, abort_run
+  use parallel_output, only: parallel_vtk_templates
   use hemodynamic_inflow, only: pulsatile, inflow_apply
   use wall_hemodynamics, only: hemo_accumulate
   
@@ -101,6 +103,10 @@ program cappuccino
 !                                                                       
 !******************************************************************************
 !
+
+  ! Start MPI (does nothing in the serial build). In a parallel run each process works in its own
+  ! directory processor<myid>/ of the case and reads the case-level files (input file) from case_dir = '../'.
+  call parallel_start
 
 !  Check command line arguments
   ! narg=command_argument_count()
@@ -123,7 +129,20 @@ program cappuccino
 
   call read_mesh
 
+  ! AMI interface (the supermesh faces are inserted in the mesh as inner faces; in a parallel run the whole interface is in one
+  ! subdomain), then, in a parallel run, the connectivity with neighbouring processes (halo cells), halo cell centres and
+  ! process-face geometry for the final numbering of the faces.
   call ami_setup
+
+  if( allocated(ami_map) ) then
+    call setup_process_connectivity( ami_map )
+  else
+    call setup_process_connectivity
+  endif
+  call parallel_vtk_templates
+
+  ! Sliding AMI interface in a parallel run: the moving region needs the halo.
+  if( ami_slide .and. parallel ) call ami_find_zone_par
 
   call create_CSR_matrix
 
@@ -262,7 +281,7 @@ program cappuccino
       
       if( source.gt.slarge .or. source.ne.source ) then   ! also stop on NaN
         write(6,'(//,a)') " *** Program terminated -  iterations diverge! ***" 
-        stop
+        call abort_run( ' *** Program terminated -  iterations diverge! ***' )
       endif
 
 
@@ -346,5 +365,7 @@ program cappuccino
 #endif
 
   call say_goodbye
+
+  call parallel_stop
 
 end program

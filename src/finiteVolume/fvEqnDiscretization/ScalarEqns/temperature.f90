@@ -47,6 +47,7 @@ subroutine calculate_temperature
   use linear_solvers
   use scalar_fluxes, only: facefluxsc  
   use moving_mesh, only: vol_unsteady
+  use mpi_module, only: halo_exchange, fine_halo, par_min, par_max
 
   implicit none
 
@@ -70,6 +71,13 @@ subroutine calculate_temperature
   prtr = 1./sigt
 
 ! Calculate gradient: 
+  ! Parallel run: halo cell values of fields used for the face fluxes
+  if ( fine_halo%n > 0 ) then
+    call halo_exchange( fine_halo, T )
+    call halo_exchange( fine_halo, vis )
+    call halo_exchange( fine_halo, den )
+  endif
+
   call grad(T,dTdxi)
 
 ! Initialize matrix and source arrays
@@ -155,6 +163,28 @@ subroutine calculate_temperature
     su(ijp) = su(ijp) + suadd
     su(ijn) = su(ijn) - suadd 
 
+  enddo
+
+  ! Process faces (parallel run): the neighbour is a halo cell, only the row of the owner cell is assembled.
+  do ib=1,numBoundaries
+    if ( bctype(ib) /= 'process' ) cycle
+    do i=1,nfaces(ib)
+      iface = startFace(ib) + i
+      ijp = owner(iface)
+      ijn = iBndValueStart(ib) + i
+
+      dcoef = viscos*prl+( ( vis(ijp) + (vis(ijn)-vis(ijp))*facint(iface) ) - viscos )*prtr
+
+      call facefluxsc( iface, ijp, ijn, &
+                       xf(iface), yf(iface), zf(iface), &
+                       arx(iface), ary(iface), arz(iface), &
+                       flmass(iface), facint(iface), gam, cSchemeT, &
+                       T, dTdxi, dcoef, cap, can, suadd )
+
+      a( kpro(iface-numInnerFaces) ) = can
+      a( diag(ijp) ) = a( diag(ijp) ) - can
+      su(ijp) = su(ijp) + suadd
+    enddo
   enddo
 
 
@@ -337,6 +367,18 @@ subroutine calculate_temperature
       k = jcell_icell_csr_index(i)
       su(ijn) = su(ijn) - a(k)*To(ijp)
     enddo
+
+    ! Process faces (parallel run)
+    if ( fine_halo%n > 0 ) then
+      call halo_exchange( fine_halo, To )
+      do ib=1,numBoundaries
+        if ( bctype(ib) /= 'process' ) cycle
+        do i=1,nfaces(ib)
+          iface = startFace(ib) + i
+          su(owner(iface)) = su(owner(iface)) - a( kpro(iface-numInnerFaces) )*To( iBndValueStart(ib) + i )
+        enddo
+      enddo
+    endif
     
     do ijp=1,numCells
       apotime=den(ijp)*vol(ijp)/timestep
@@ -375,8 +417,8 @@ subroutine calculate_temperature
 
 
 ! Report range of scalar values and clip if negative
-  fimin = minval( T(1:numCells) )
-  fimax = maxval( T(1:numCells) )
+  fimin = par_min( minval( T(1:numCells) ) )
+  fimax = par_max( maxval( T(1:numCells) ) )
   
   write(6,'(2x,es11.4,a,es11.4)') fimin,' <= Temperature <= ',fimax
 

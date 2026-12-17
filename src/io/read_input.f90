@@ -8,6 +8,7 @@ subroutine read_input_file
 !
   use types
   use parameters
+  use mpi_module, only: case_dir, abort_run, parallel
   use gradients, only: lstsq, lstsq_qr, lstsq_dm, lstsq_fw, gauss, node_gauss, limiter
   use velocity, only: calcU, urfU, gdsU, cSchemeU, dSchemeU, nrelaxU, lSolverU, maxiterU, tolAbsU, tolRelU
   use pressure, only: calcP, urfP, lSolverP, maxiterP, tolAbsP, tolRelP
@@ -66,7 +67,7 @@ subroutine read_input_file
   !
   namelist / input_parameters /   &
         title, &              ! Descriptive name of the case which will be written in monitor file.                             
-        mesh_format, &        ! Mesh format 'nativeMesh' for native polyMesh format or 'foamMesh' for OpenFOAM polyMesh.
+        mesh_format, &        ! Mesh format: 'nativeMesh' (native polyMesh), 'myehurMesh' (native polyMesh from myehur-polymesher, polyhedral, vertex-average face geometry) or 'foamMesh' (OpenFOAM polyMesh).
         lread, &              ! Read restart file - continue simulation from saved state?  True/False.
         lwrite,&              ! Control writing of the certain outut files. True/False.
         ltest, &              ! Verbosity for linear solver convergence (for troubleshooting) True/False. 
@@ -439,7 +440,11 @@ subroutine read_input_file
   write(*,*) " List of simulation control parameters and their values"
   write(*,*)
 
-  open(unit=10,file=input_file,form='formatted',status='old',iostat=os)
+  open(unit=10,file=trim(case_dir)//trim(input_file),form='formatted',status='old',iostat=os)
+  if ( os /= 0 ) then
+    write(*,'(a)') '  Cannot open the input file '//trim(case_dir)//trim(input_file)
+    call abort_run( ' ' )
+  endif
   read(unit=10,nml=input_parameters)
 
   write(*,nml=input_parameters) ! Print the namelist variables.

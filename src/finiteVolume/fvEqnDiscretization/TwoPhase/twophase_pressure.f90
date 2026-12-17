@@ -43,6 +43,7 @@ module twophase_pressure
   use velocity, only: updateVelocityAtBoundary
   use pressure, only: lSolverP, maxiterP, tolAbsP, tolRelP, urfP
   use clsvof, only: flvol, fbal, cl_contErr
+  use mpi_module, only: halo_exchange, fine_halo, par_max, global_cell_value
 
   implicit none
 
@@ -61,12 +62,20 @@ subroutine calcp_twophase
 !
   implicit none
 
-  integer :: i, k, ijp, ijn
+  integer :: i, k, ijp, ijn, ib, iface
   real(dp) :: cap, kj, fxp, fxn, ui, vi, wi, dpxi, dpyi, dpzi, xpn, ypn, zpn, ppref
   real(dp), dimension(:), allocatable :: dvol
 
   a = 0.0_dp
   su = 0.0_dp
+
+  ! Parallel run: halo values of the fields of the Rhie-Chow interpolation
+  call halo_exchange( fine_halo, u )
+  call halo_exchange( fine_halo, v )
+  call halo_exchange( fine_halo, w )
+  call halo_exchange( fine_halo, p )
+  call halo_exchange( fine_halo, apu )
+  call halo_exchange( fine_halo, dPdxi )
 
   ! > Assemble the pressure correction equation and find the volume flux by Rhie-Chow interpolation
 
@@ -116,8 +125,54 @@ subroutine calcp_twophase
 
   end do
 
+  ! Process faces (parallel run): only the row of the owner cell is assembled, the neighbouring process does the other one.
+  do ib=1,numBoundaries
+
+    if ( bctype(ib) /= 'process' ) cycle
+
+    do i=1,nfaces(ib)
+
+      iface = startFace(ib) + i
+      ijp = owner(iface)
+      ijn = iBndValueStart(ib) + i
+
+      fxn = facint(iface)
+      fxp = 1.0_dp - fxn
+
+      xpn = xc(ijn) - xc(ijp)
+      ypn = yc(ijn) - yc(ijp)
+      zpn = zc(ijn) - zc(ijp)
+
+      kj = vol(ijp)*apu(ijp)*fxp + vol(ijn)*apu(ijn)*fxn
+      cap = -kj*Df(iface)
+
+      ui = u(ijp)*fxp + u(ijn)*fxn
+      vi = v(ijp)*fxp + v(ijn)*fxn
+      wi = w(ijp)*fxp + w(ijn)*fxn
+
+      dpxi = ( dPdxi(1,ijn)*fxn + dPdxi(1,ijp)*fxp )*xpn
+      dpyi = ( dPdxi(2,ijn)*fxn + dPdxi(2,ijp)*fxp )*ypn
+      dpzi = ( dPdxi(3,ijn)*fxn + dPdxi(3,ijp)*fxp )*zpn
+
+      flvol(iface) = ui*arx(iface) + vi*ary(iface) + wi*arz(iface) &
+                   + cap*( p(ijn) - p(ijp) - dpxi - dpyi - dpzi - fbal(iface) )
+
+      a( kpro(iface-numInnerFaces) ) = cap
+
+      k = diag(ijp)
+      a(k) = a(k) - cap
+
+      su(ijp) = su(ijp) - flvol(iface)
+
+    enddo
+
+  enddo
+
   ! Closed domain: no flux through the boundary faces (wall, symmetry, empty), zero Neumann condition for p'.
-  flvol(numInnerFaces+1:numFaces) = 0.0_dp
+  do ib=1,numBoundaries
+    if ( bctype(ib) == 'process' ) cycle
+    flvol( startFace(ib)+1 : startFace(ib)+nfaces(ib) ) = 0.0_dp
+  enddo
 
   if(ltest) write(6,'(19x,a,1pe10.3)') ' Initial sum  =',sum(su)
 
@@ -133,15 +188,25 @@ subroutine calcp_twophase
     flvol(i) = flvol(i) + a(k)*( pp(ijn) - pp(ijp) )
   enddo
 
+  call halo_exchange( fine_halo, pp )
+
+  do ib=1,numBoundaries
+    if ( bctype(ib) /= 'process' ) cycle
+    do i=1,nfaces(ib)
+      iface = startFace(ib) + i
+      flvol(iface) = flvol(iface) + a( kpro(iface-numInnerFaces) )*( pp(iBndValueStart(ib)+i) - pp(owner(iface)) )
+    enddo
+  enddo
+
   ! Reference pressure correction
-  ppref = pp(pRefCell)
+  ppref = global_cell_value( pp, pRefCell )
 
   ! Source(u_i) = sum_f {-p'}_f * S_fi, correction is u = u* + sum_f {-p'}_f * S_fi / ap.
   call gradp_and_sources(pp)
 
-  u(1:numCells) = u(1:numCells) + su*apu
-  v(1:numCells) = v(1:numCells) + sv*apv
-  w(1:numCells) = w(1:numCells) + sw*apw
+  u(1:numCells) = u(1:numCells) + su*apu(1:numCells)
+  v(1:numCells) = v(1:numCells) + sv*apv(1:numCells)
+  w(1:numCells) = w(1:numCells) + sw*apw(1:numCells)
   p(1:numCells) = p(1:numCells) + urfp*( pp(1:numCells) - ppref )
 
   call updateVelocityAtBoundary
@@ -155,7 +220,14 @@ subroutine calcp_twophase
     dvol(owner(i)) = dvol(owner(i)) + flvol(i)
     dvol(neighbour(i)) = dvol(neighbour(i)) - flvol(i)
   enddo
-  cl_contErr = maxval( abs(dvol)/vol(1:numCells) )*timestep
+  do ib=1,numBoundaries
+    if ( bctype(ib) /= 'process' ) cycle
+    do i=1,nfaces(ib)
+      iface = startFace(ib) + i
+      dvol(owner(iface)) = dvol(owner(iface)) + flvol(iface)
+    enddo
+  enddo
+  cl_contErr = par_max( maxval( abs(dvol)/vol(1:numCells) ) )*timestep
   deallocate( dvol )
 
   write(6,'(19x,a,1pe10.3)') ' Max. volume continuity error [dt div(u)] = ', cl_contErr

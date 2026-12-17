@@ -37,6 +37,7 @@ module FS_DES_k_omega_SST
   use k_omega_SST, only: sst_blending, sst_production, sst_solve, sst_f1, sst_max_edge_length, modify_mu_eff, &
                          sst_bettast, sst_cmu25, modify_viscosity_inlet_k_omega_sst
   use curvature_sensor, only: pm_laplacian_scalar
+  use mpi_module, only: halo_exchange, fine_halo, par_sum, par_min, par_max
 
   implicit none
 
@@ -97,6 +98,7 @@ subroutine fs_trigger
 
   om(1:numCells) = Vorticity(1:numCells)
   do ib=1,numBoundaries         ! boundary value of Omega: the owner cell value (zero gradient)
+    if ( bctype(ib) == 'process' ) cycle     ! halo slots: values of the neighbouring subdomain, exchanged below
     do i=1,nfaces(ib)
       iface = startFace(ib) + i
       ijb = iBndValueStart(ib) + i
@@ -104,6 +106,7 @@ subroutine fs_trigger
     enddo
   enddo
 
+  call halo_exchange( fine_halo, om )
   call grad( om, gom )
   call pm_laplacian_scalar( om, gom, lapom )
 
@@ -120,8 +123,8 @@ subroutine fs_trigger
 
   ncalls = ncalls + 1
   if ( mod(ncalls,50) == 1 ) then
-    write(*,'(a,f6.2,a,f9.2,a,f9.2)') '  FS-DES: cells with f_Pi > 0.5: ',100.0_dp*nact/numCells,' %,  min Pi: ',minval(pisens), &
-                                      ',  max Pi: ',maxval(pisens)
+    write(*,'(a,f6.2,a,f9.2,a,f9.2)') '  FS-DES: cells with f_Pi > 0.5: ',100.0_dp*par_sum(nact)/par_sum(numCells), &
+                                      ' %,  min Pi: ',par_min(minval(pisens)),',  max Pi: ',par_max(maxval(pisens))
     if ( fdump_on() ) then
       open(unit=78,file='fsdes_dump.txt')
       do inp=1,numCells

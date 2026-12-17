@@ -68,6 +68,7 @@ subroutine set_timescale
   use geometry, only: numCells,numBoundaries,iBndValueStart,bctype,nfaces,startFace,arx,ary,arz,x,y,z,vol
   use variables, only: u,v,w!,T,den
   use parameters, only: timestep,onethird!,lbuoy,gravx,gravy,gravz
+  use mpi_module, only: par_sum, par_max, par_min
 
   implicit none
 !
@@ -88,13 +89,13 @@ real(dp) :: dtu
 !
 
 ! > Lenth scale based on cube root of computational domain volume
-lenvol = sum( Vol(1:numCells) )**onethird
+lenvol = par_sum( sum( Vol(1:numCells) ) )**onethird
 
 
 ! > Length scale based on spatial extent of the computation domain
-lenx = maxval(x) - minval(x) 
-leny = maxval(y) - minval(y) 
-lenz = maxval(z) - minval(z) 
+lenx = par_max( maxval(x) ) - par_min( minval(x) )
+leny = par_max( maxval(y) ) - par_min( minval(y) )
+lenz = par_max( maxval(z) ) - par_min( minval(z) )
 lenext = max(lenx, leny, lenz)
 
 ! > Length scale based on the spatial extent of the inlet area
@@ -107,6 +108,7 @@ do ib=1,numBoundaries
     enddo
   endif
 enddo
+areabc = par_sum( areabc )
 lenbc = sqrt(areabc)
 
 ! > Final lengthscale choice - a la CFX:
@@ -139,9 +141,10 @@ do ib=1,numBoundaries
     enddo
   endif
 enddo
+ubc = par_max( ubc )
 
 ! Arithmetic average velocity in the domain interior 
-uavg =  sum( sqrt(u(1:numCells)**2+v(1:numCells)**2+w(1:numCells)**2) ) / dble(numCells)
+uavg =  par_sum( sum( sqrt(u(1:numCells)**2+v(1:numCells)**2+w(1:numCells)**2) ) ) / par_sum( dble(numCells) )
 
 ! ! > Velocity scale based on pressure difference over open boundaries like pressure inlets or outlets
 ! rhoavg = sum( den(1:numCells) ) / dble(numCells)

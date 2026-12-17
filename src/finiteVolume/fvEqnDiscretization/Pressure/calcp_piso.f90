@@ -63,6 +63,7 @@ subroutine calcp_piso
   use nablap
   use velocity, only: updateVelocityAtBoundary
   use moving_mesh, only: DynamicMesh, flmass_grid, mm_pressure_source
+  use mpi_module, only: halo_exchange, fine_halo, par_sum, numCellsGlobal
 #ifdef LIS  
   use LIS_linear_solvers, only: lis_spsolve
 #endif
@@ -71,7 +72,7 @@ subroutine calcp_piso
 !
 !***********************************************************************
 !
-  integer :: i, k, ib, if, istage
+  integer :: i, k, ib, if, istage, iface
   integer :: ijp, ijn, ijb
   integer :: iPer, l, iftwin
   ! integer :: inp
@@ -103,6 +104,17 @@ subroutine calcp_piso
     sv = rV
     sw = rW
 
+    ! Parallel run: halo cell values of the velocity components and the other fields used below
+    if ( fine_halo%n > 0 ) then
+      call halo_exchange( fine_halo, u )
+      call halo_exchange( fine_halo, v )
+      call halo_exchange( fine_halo, w )
+      call halo_exchange( fine_halo, den )
+      call halo_exchange( fine_halo, apu )
+      call halo_exchange( fine_halo, apv )
+      call halo_exchange( fine_halo, apw )
+    endif
+
     ! Assemble H(U) = - sum_j {a_j*U_pj}, j - runs trough neighbour indices
     ! Assemble H(V) = - sum_j {a_j*V_pj}, j - runs trough neighbour indices  
     ! Assemble H(W) = - sum_j {a_j*W_pj}, j - runs trough neighbour indices
@@ -125,6 +137,20 @@ subroutine calcp_piso
 
     ! The cells on the two sides of a periodic boundary are neighbours too, their coefficients are stored after the
     ! inner face ones. (Without these terms H(U) loses momentum at the periodic plane.)
+    ! Process faces (parallel run): only the row of the owner cell
+    do ib=1,numBoundaries
+      if ( bctype(ib) /= 'process' ) cycle
+      do i=1,nfaces(ib)
+        iface = startFace(ib) + i
+        ijp = owner(iface)
+        ijn = iBndValueStart(ib) + i
+        k = kpro(iface-numInnerFaces)
+        su(ijp) = su(ijp) - h(k)*u(ijn)
+        sv(ijp) = sv(ijp) - h(k)*v(ijn)
+        sw(ijp) = sw(ijp) - h(k)*w(ijn)
+      enddo
+    enddo
+
     iPer = 0
     l = numInnerFaces
     do ib=1,numBoundaries
@@ -154,9 +180,15 @@ subroutine calcp_piso
     end do
  
     ! HbyA
-    u(1:numCells) = apu*su
-    v(1:numCells) = apv*sv
-    w(1:numCells) = apw*sw
+    u(1:numCells) = apu(1:numCells)*su
+    v(1:numCells) = apv(1:numCells)*sv
+    w(1:numCells) = apw(1:numCells)*sw
+
+    if ( fine_halo%n > 0 ) then
+      call halo_exchange( fine_halo, u )
+      call halo_exchange( fine_halo, v )
+      call halo_exchange( fine_halo, w )
+    endif
 
 
     ! ! Tentative (!) velocity gradients used for velocity interpolation: 
@@ -213,6 +245,23 @@ subroutine calcp_piso
       su(ijn) = su(ijn)+flmass(i) 
 
     end do
+
+    ! Process faces (parallel run): the neighbour is a halo cell, only the row of the owner cell is assembled
+    do ib=1,numBoundaries
+      if ( bctype(ib) /= 'process' ) cycle
+      do i=1,nfaces(ib)
+        iface = startFace(ib) + i
+        ijp = owner(iface)
+        ijn = iBndValueStart(ib) + i
+        call facefluxmass_piso( iface, ijp, ijn, arx(iface), ary(iface), arz(iface), facint(iface), cap, can, flmass(iface) )
+
+        ! Moving mesh: mass flux relative to the moving face.
+        if( DynamicMesh ) flmass(iface) = flmass(iface) - flmass_grid(iface)
+        a( kpro(iface-numInnerFaces) ) = can
+        a( diag(ijp) ) = a( diag(ijp) ) - can
+        su(ijp) = su(ijp) - flmass(iface)
+      enddo
+    enddo
 
 
     !// "adjusts the inlet and outlet fluxes to obey continuity, which is necessary for creating a well-posed
@@ -365,10 +414,13 @@ subroutine calcp_piso
 #endif
 
       ! We have pure Neumann problem - take out the average of the field as the additive constant
-      pavg = sum(pp(1:numCells))/dble(numCells)
+      pavg = par_sum( sum(pp(1:numCells)) )/dble(numCellsGlobal)
 
       ! Under-relaxation
       p(1:numCells) = (1.0_dp-urfP)*p(1:numCells) + urfP*(pp(1:numCells)-pavg)
+
+      ! Parallel run: pressure in halo cells
+      if ( fine_halo%n > 0 ) call halo_exchange( fine_halo, p )
 
       ! Pressure gradient
       do istage=1,nipgrad
@@ -400,6 +452,18 @@ subroutine calcp_piso
 
         enddo                                                                                                        
 
+        ! Process faces (parallel run)
+        do ib=1,numBoundaries
+          if ( bctype(ib) /= 'process' ) cycle
+          do i=1,nfaces(ib)
+            iface = startFace(ib) + i
+            ijp = owner(iface)
+            ijn = iBndValueStart(ib) + i
+            call fluxmc(ijp, ijn, xf(iface), yf(iface), zf(iface), arx(iface), ary(iface), arz(iface), facint(iface), fmcor)
+            su(ijp) = su(ijp)-fmcor
+          enddo
+        enddo
+
       !                                                                                        
       ! We have hit the last iteration of nonorthogonality correction: 
       !                     
@@ -420,6 +484,17 @@ subroutine calcp_piso
 
             flmass(if) = flmass(if) + a(k) * (p(ijn)-p(ijp))
       
+        enddo
+
+        ! Process faces (parallel run)
+        do ib=1,numBoundaries
+          if ( bctype(ib) /= 'process' ) cycle
+          do i=1,nfaces(ib)
+            iface = startFace(ib) + i
+            ijp = owner(iface)
+            ijn = iBndValueStart(ib) + i
+            flmass(iface) = flmass(iface) + a( kpro(iface-numInnerFaces) ) * (p(ijn)-p(ijp))
+          enddo
         enddo
                                                                                                       
 
@@ -460,9 +535,9 @@ subroutine calcp_piso
 
     ! Correction is: u = u* + sum_f {-p}_f * S_fi / ap.
 
-    u(1:numCells) = u(1:numCells) + su*apu
-    v(1:numCells) = v(1:numCells) + sv*apv
-    w(1:numCells) = w(1:numCells) + sw*apw
+    u(1:numCells) = u(1:numCells) + su*apu(1:numCells)
+    v(1:numCells) = v(1:numCells) + sv*apv(1:numCells)
+    w(1:numCells) = w(1:numCells) + sw*apw(1:numCells)
 
     !+++
 

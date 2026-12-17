@@ -19,6 +19,8 @@ module block_amg
 !                          approximation of plain aggregation.
 ! * Outer iteration      : right-preconditioned flexible GMRES(m).
 !
+  use mpi_module, only: halo_exchange, fine_halo, par_sum
+
   implicit none
 
   integer, parameter, private :: dp = kind(1.0d0)
@@ -50,6 +52,14 @@ module block_amg
     integer :: nlev = 0
     integer, allocatable :: perm(:)
     type(amg_level), allocatable :: lev(:)
+    ! Parallel run: the matrix of the subdomain has block columns of halo cells (column index > n). The AMG hierarchy is
+    ! built from the subdomain-local part only (additive Schwarz type preconditioner), the Krylov iteration uses the whole
+    ! matrix: the blocks in halo columns are kept here, row pointers hia, columns hja = slot - n, values hval.
+    integer :: nh = 0
+    integer, allocatable :: kloc(:), khalo(:)   ! position in the full CSR of the local and of the halo blocks
+    integer, allocatable :: hia(:), hja(:)
+    real(dp), allocatable :: hval(:,:,:)
+    real(dp), allocatable :: xe(:,:)            ! work: vector with halo values
   end type
 
   ! Parameters (can be set from outside, defaults are reasonable)
@@ -537,20 +547,43 @@ contains
     integer, intent(in) :: n, ia(n+1), ja(:)
     real(dp), intent(in) :: val(bs,bs,*)
     logical, intent(in) :: rebuild
-    integer :: l, nc, k, nnz
-    integer, allocatable :: agg(:), emap(:)
+    integer :: l, nc, k, nnz, nl, nh, i, kl, kh
+    integer, allocatable :: agg(:), emap(:), ial(:), jal(:)
 
     nnz = ia(n+1) - 1
     if (rebuild .or. .not. h%built) then
       if (allocated(h%lev)) deallocate(h%lev)
       allocate(h%lev(amg_max_levels))
       if (allocated(h%perm)) deallocate(h%perm)
-      allocate(h%perm(nnz))
-      call bcsr_from_pattern(h%lev(1)%A, n, ia, ja, h%perm)
+      ! Split the pattern into the subdomain-local part (columns <= n) and the halo columns (parallel run)
+      nh = count( ja(1:nnz) > n )
+      nl = nnz - nh
+      allocate( ial(n+1), jal(nl) )
+      if (allocated(h%kloc)) deallocate(h%kloc, h%khalo, h%hia, h%hja)
+      if (allocated(h%hval)) deallocate(h%hval)
+      allocate( h%kloc(nl), h%khalo(nh), h%hia(n+1), h%hja(nh), h%hval(bs,bs,nh) )
+      h%nh = nh
+      ial(1) = 1; h%hia(1) = 1; kl = 0; kh = 0
+      do i=1,n
+        do k=ia(i), ia(i+1)-1
+          if ( ja(k) <= n ) then
+            kl = kl + 1; jal(kl) = ja(k); h%kloc(kl) = k
+          else
+            kh = kh + 1; h%hja(kh) = ja(k) - n; h%khalo(kh) = k
+          end if
+        end do
+        ial(i+1) = kl + 1; h%hia(i+1) = kh + 1
+      end do
+      allocate(h%perm(nl))
+      call bcsr_from_pattern(h%lev(1)%A, n, ial, jal, h%perm)
+      deallocate( ial, jal )
       h%built = .false.
     end if
-    do k=1,nnz
-      h%lev(1)%A%val(:,:,h%perm(k)) = val(:,:,k)
+    do k=1,size(h%kloc)
+      h%lev(1)%A%val(:,:,h%perm(k)) = val(:,:,h%kloc(k))
+    end do
+    do k=1,h%nh
+      h%hval(:,:,k) = val(:,:,h%khalo(k))
     end do
 
     if (.not. h%built) then
@@ -607,6 +640,39 @@ contains
 !=============================================================================
 ! Cycle:  x <- x + coarse correction + smoothing, on level l (x,b in lev(l)%x,%b)
 !=============================================================================
+  subroutine matvec_full(h, x, y)
+    ! y = A x with the whole matrix of the subdomain, including the blocks in halo columns (parallel run)
+    type(amg_hierarchy), intent(inout) :: h
+    real(dp), intent(in)  :: x(:,:)
+    real(dp), intent(out) :: y(:,:)
+    integer :: n, i, k, nx
+    n = h%lev(1)%A%n
+    call bmv(h%lev(1)%A, x, y)
+    if ( h%nh > 0 ) then
+      nx = max( n, maxval( fine_halo%slot ) )
+      if ( allocated(h%xe) ) then
+        if ( size(h%xe,2) /= nx ) deallocate( h%xe )
+      end if
+      if ( .not. allocated(h%xe) ) allocate( h%xe(bs,nx) )
+      h%xe(:,1:n) = x(:,1:n)
+      call halo_exchange( fine_halo, h%xe )
+      do i=1,n
+        do k=h%hia(i), h%hia(i+1)-1
+          y(:,i) = y(:,i) + mv4( h%hval(:,:,k), h%xe(:,n+h%hja(k)) )
+        end do
+      end do
+    end if
+  end subroutine
+
+  subroutine resid_full(h, x, b, r)
+    ! r = b - A x with the whole matrix of the subdomain
+    type(amg_hierarchy), intent(inout) :: h
+    real(dp), intent(in)  :: x(:,:), b(:,:)
+    real(dp), intent(out) :: r(:,:)
+    call matvec_full(h, x, r)
+    r = b - r
+  end subroutine
+
   recursive subroutine amg_cycle_rec(h, l)
     type(amg_hierarchy), intent(inout) :: h
     integer, intent(in) :: l
@@ -676,8 +742,8 @@ contains
     allocate(V(bs,n,m+1), Z(bs,n,m), r(bs,n), w(bs,n))
     allocate(H_(m+1,m), cs(m), sn(m), g(m+1), yv(m))
 
-    call residual(h%lev(1)%A, x, b, r)
-    beta = sqrt(sum(r*r))
+    call resid_full(h, x, b, r)
+    beta = sqrt(par_sum(sum(r*r)))
     res0 = beta
     resf = beta
     iters = 0
@@ -692,12 +758,12 @@ contains
       kk = 0
       do j=1,m
         call amg_precond(h, V(:,:,j), Z(:,:,j))
-        call bmv(h%lev(1)%A, Z(:,:,j), w)
+        call matvec_full(h, Z(:,:,j), w)
         do i=1,j                                     ! modified Gram-Schmidt
-          H_(i,j) = sum(w*V(:,:,i))
+          H_(i,j) = par_sum(sum(w*V(:,:,i)))
           w = w - H_(i,j)*V(:,:,i)
         end do
-        H_(j+1,j) = sqrt(sum(w*w))
+        H_(j+1,j) = sqrt(par_sum(sum(w*w)))
         if (H_(j+1,j) > 1.0e-300_dp) V(:,:,j+1) = w/H_(j+1,j)
         do i=1,j-1                                   ! apply previous Givens rotations
           tmp      =  cs(i)*H_(i,j) + sn(i)*H_(i+1,j)
@@ -730,8 +796,8 @@ contains
       do j=1,kk
         x = x + yv(j)*Z(:,:,j)
       end do
-      call residual(h%lev(1)%A, x, b, r)
-      beta = sqrt(sum(r*r))
+      call resid_full(h, x, b, r)
+      beta = sqrt(par_sum(sum(r*r)))
       resf = beta
       if (beta <= target_res .or. itot >= maxit) exit outer
     end do outer
@@ -740,10 +806,10 @@ contains
   end subroutine
 
   subroutine amg_matvec(h, x, y)
-    type(amg_hierarchy), intent(in) :: h
+    type(amg_hierarchy), intent(inout) :: h
     real(dp), intent(in)  :: x(bs,h%lev(1)%A%n)
     real(dp), intent(out) :: y(bs,h%lev(1)%A%n)
-    call bmv(h%lev(1)%A, x, y)
+    call matvec_full(h, x, y)
   end subroutine
 
 end module block_amg

@@ -52,6 +52,7 @@ subroutine calcp_simple
   use velocity, only: updateVelocityAtBoundary
   use porous_media, only: porous, por_simple_correction
   use moving_mesh, only: DynamicMesh, flmass_grid, mm_pressure_source
+  use mpi_module, only: halo_exchange, fine_halo, par_any, global_cell_value
   
 #ifdef LIS  
   use LIS_linear_solvers, only: lis_spsolve
@@ -71,6 +72,20 @@ subroutine calcp_simple
   ! Clear matrix coefficient and default rhs vector arrays
   a = 0.0_dp
   su = 0.0_dp
+
+  ! Parallel run: values in halo cells (neighbours across process boundaries) of fields used in Rhie-Chow interpolation.
+  ! (The pressure gradient dPdxi is exchanged in gradp_and_sources; p, apu and dPdxi are also done there.)
+  if ( fine_halo%n > 0 ) then
+    call halo_exchange( fine_halo, u )
+    call halo_exchange( fine_halo, v )
+    call halo_exchange( fine_halo, w )
+    call halo_exchange( fine_halo, p )
+    call halo_exchange( fine_halo, den )
+    call halo_exchange( fine_halo, apu )
+    call halo_exchange( fine_halo, apv )
+    call halo_exchange( fine_halo, apw )
+    call halo_exchange( fine_halo, dPdxi )
+  endif
 
 
   ! Tentative (!) velocity gradients used for velocity interpolation: 
@@ -123,6 +138,32 @@ subroutine calcp_simple
 
   end do
 
+
+  ! Process faces (parallel run): the neighbour is a halo cell, only the row of the owner cell is assembled.
+  ! The neighbouring process computes the same coefficient (the equation is symmetric) and the opposite mass flux.
+  do ib=1,numBoundaries
+
+    if ( bctype(ib) /= 'process' ) cycle
+
+    do i=1,nfaces(ib)
+
+      iface = startFace(ib) + i
+      ijp = owner(iface)
+      ijn = iBndValueStart(ib) + i
+
+      call facefluxmass2( iface, ijp, ijn, arx(iface), ary(iface), arz(iface), facint(iface), cap, can, flmass(iface) )
+
+      ! Moving mesh: mass flux relative to the moving face.
+      if( DynamicMesh ) flmass(iface) = flmass(iface) - flmass_grid(iface)
+
+      a( kpro(iface-numInnerFaces) ) = cap
+      a( diag(ijp) ) = a( diag(ijp) ) - cap
+
+      su(ijp) = su(ijp) - flmass(iface)
+
+    end do
+
+  end do
 
 
   ! Add contributions to source of the boundaries.
@@ -315,6 +356,28 @@ subroutine calcp_simple
 
     end do
 
+    ! Process faces (parallel run)
+    do ib=1,numBoundaries
+
+      if ( bctype(ib) /= 'process' ) cycle
+
+      do i=1,nfaces(ib)
+
+        iface = startFace(ib) + i
+        ijp = owner(iface)
+        ijn = iBndValueStart(ib) + i
+
+        call facefluxCompressible( ijp, ijn, xf(iface), yf(iface), zf(iface), flmass(iface), facint(iface), pp, dpdxi, &
+                                   cap, can, suadd )
+
+        a( kpro(iface-numInnerFaces) ) = a( kpro(iface-numInnerFaces) ) + can
+        a( diag(ijp) ) = a( diag(ijp) ) - can
+        su(ijp) = su(ijp) + suadd
+
+      end do
+
+    end do
+
   endif
 
   ! > END: Additional matrix and RHS terms for compressible flows.
@@ -347,6 +410,17 @@ subroutine calcp_simple
 
       flmass(iface) = flmass(iface) + a(k) * (pp(ijn)-pp(ijp)) 
   
+    enddo
+
+    ! Process faces (parallel run): the same correction is done by the neighbour with opposite sign
+    do ib=1,numBoundaries
+      if ( bctype(ib) /= 'process' ) cycle
+      do i=1,nfaces(ib)
+        iface = startFace(ib) + i
+        ijp = owner(iface)
+        ijn = iBndValueStart(ib) + i
+        flmass(iface) = flmass(iface) + a( kpro(iface-numInnerFaces) ) * (pp(ijn)-pp(ijp))
+      enddo
     enddo
 
 
@@ -405,7 +479,8 @@ subroutine calcp_simple
     !   
 
     ! Reference pressure correction - p'
-    ppref = pp(pRefCell)
+    ! (In a parallel run the reference cell is in one subdomain, its value is known to all.)
+    ppref = global_cell_value( pp, pRefCell )
 
     ! If there is a pressure boundary then set p'=0
     do ib=1,numBoundaries 
@@ -414,6 +489,8 @@ subroutine calcp_simple
         exit
       endif
     enddo
+    ! A pressure boundary may exist in other subdomains only
+    if ( par_any( any( bctype(1:numBoundaries) == 'pressure' ) ) ) ppref = 0.0_dp
 
 
 
@@ -426,9 +503,9 @@ subroutine calcp_simple
       ! Porous zones: u' = A^-1 F' with the 3x3 block of the resistance tensor in porous cells
       call por_simple_correction
     else
-      u(1:numCells) = u(1:numCells) + su*apu
-      v(1:numCells) = v(1:numCells) + sv*apv
-      w(1:numCells) = w(1:numCells) + sw*apw
+      u(1:numCells) = u(1:numCells) + su*apu(1:numCells)
+      v(1:numCells) = v(1:numCells) + sv*apv(1:numCells)
+      w(1:numCells) = w(1:numCells) + sw*apw(1:numCells)
     endif
     p(1:numCells) = p(1:numCells) + urfp*(pp(1:numCells)-ppref)
 
@@ -465,6 +542,19 @@ subroutine calcp_simple
         su(ijn) = su(ijn)+fmcor 
 
       enddo                                                              
+
+      ! Process faces (parallel run)
+      do ib=1,numBoundaries
+        if ( bctype(ib) /= 'process' ) cycle
+        do i=1,nfaces(ib)
+          iface = startFace(ib) + i
+          ijp = owner(iface)
+          ijn = iBndValueStart(ib) + i
+          call fluxmc2( ijp, ijn, arx(iface), ary(iface), arz(iface), fmcor )
+          flmass(iface) = flmass(iface)+fmcor
+          su(ijp) = su(ijp)-fmcor
+        enddo
+      enddo
 
       ! Periodic faces
       iPer = 0

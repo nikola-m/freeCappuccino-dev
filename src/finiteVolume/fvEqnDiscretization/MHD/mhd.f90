@@ -11,6 +11,7 @@ use types
 use parameters
 use geometry
 use variables
+use mpi_module, only: halo_exchange, fine_halo, global_cell_value
 
 implicit none
 
@@ -102,6 +103,7 @@ subroutine calculate_Lorentz_force
 
   ! Update induced current at boundaries (useful in fvxDiv( u x B ) calculation.)
   do ib=1,numBoundaries
+    if ( bctype(ib) == 'process' ) cycle   ! parallel run: halo values are exchanged below
     do i=1,nfaces(ib)      
       ijb = iBndValueStart(ib) + i
       curix(ijb)=v(ijb)*bmagz(ijb)-w(ijb)*bmagy(ijb)
@@ -109,6 +111,13 @@ subroutine calculate_Lorentz_force
       curiz(ijb)=u(ijb)*bmagy(ijb)-v(ijb)*bmagx(ijb)
     end do
   enddo
+
+  ! Parallel run: induced current in the halo cells of the process faces
+  if ( fine_halo%n > 0 ) then
+    call halo_exchange( fine_halo, curix )
+    call halo_exchange( fine_halo, curiy )
+    call halo_exchange( fine_halo, curiz )
+  endif
 
   ! write(6,*) "  Induced current: ", sum(curix), sum(curiy), sum(curiz)
   ! write(6,*) "  Force Lorentz: ", sum(florx)/numcells
@@ -165,7 +174,7 @@ subroutine calculate_electric_potential
   call csrsolve(lSolverEpot, pp, su, resnorm, maxiterEpot, tolAbsEpot, tolRelEpot, 'Epot') 
  
   ! First way:
-  ppref = pp(pRefCell)
+  ppref = global_cell_value( pp, pRefCell )   ! (parallel run: the reference cell is in one subdomain, its value is known to all)
   Epot(1:numCells) = (1.0_dp-urfEpot)*Epot(1:numCells) + urfEpot*(pp(1:numCells)-ppref)
   ! Second way:
   ! epavg = sum(pp(1:numCells))/dble(numCells)
