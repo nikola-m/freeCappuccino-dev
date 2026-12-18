@@ -90,6 +90,7 @@ module coupled_pU
   use mpi_module, only: parallel, abort_run, halo_exchange, fine_halo, par_sum, par_any, global_cell_value, local_cell
   use block_amg, only: amg_hierarchy, amg_setup, amg_fgmres, amg_verbose, amg_smoother, amg_cycle, &
                        amg_theta, amg_coarse_size, amg_nu1, amg_nu2, amg_ccf, amg_max_levels
+  use dist_amg, only: dam_hierarchy, dam_setup_block, dam_solve_block
 
   implicit none
 
@@ -102,6 +103,9 @@ module coupled_pU
   real(dp) :: cpl_tolRel   = 0.05_dp   ! Relative residual drop of linear solver per outer iteration
   real(dp) :: cpl_tolAbs   = 1.0e-14_dp
   real(dp) :: cpl_urfP     = 1.0_dp    ! Under-relaxation of pressure update (1 = none)
+  character(len=6) :: cpl_amg = 'auto'  ! AMG of the linear solver: 'global' (distributed AMG, module dist_amg, iteration counts
+                                            ! independent of the number of subdomains), 'local' (block_amg, the hierarchy of a
+                                            ! subdomain only) or 'auto' (global in a parallel run, local in a serial one)
   integer  :: cpl_rebuild  = 10        ! Rebuild AMG aggregates every cpl_rebuild outer iterations (values are refreshed always)
   real(dp) :: cpl_contScale = 1.0_dp   ! Scaling of continuity rows (affects only the linear solver norm)
   real(dp) :: cpl_rhoBlend = 1.0_dp    ! All speeds: weight of the deferred central density correction (0 = pure upwind density)
@@ -129,12 +133,14 @@ module coupled_pU
 
   public :: coupled, calc_coupled_pU
   public :: cpl_rcInteriorOnly, cpl_rcNonOrth
+  public :: cpl_amg
   public :: cpl_maxit, cpl_restart, cpl_tolRel, cpl_tolAbs, cpl_urfP, cpl_rebuild, cpl_contScale
   public :: cpl_rhoBlend, cpl_pseudoCFL, cpl_cflRamp, cpl_sutherland, cpl_Tref, cpl_Ssuth
   ! AMG parameters, re-exported so that read_input only needs this module
   public :: amg_verbose, amg_smoother, amg_cycle, amg_theta, amg_coarse_size, amg_nu1, amg_nu2, amg_ccf, amg_max_levels
 
   type(amg_hierarchy), save :: amg
+  type(dam_hierarchy), save :: gamg           ! distributed AMG (cpl_amg)
   real(dp), allocatable, save :: bval(:,:,:)       ! (4,4,nnz) block matrix values, CSR order of sparse_matrix
   real(dp), allocatable, save :: rhsb(:,:)         ! (4,numCells)
   real(dp), allocatable, save :: solb(:,:)         ! (4,numCells)
@@ -410,7 +416,7 @@ subroutine calc_coupled_pU
   real(dp) :: ui, vi, wi
   real(dp) :: capv, Evv, rhou, Cu, rhoc, Mf2, beta, Cc, rb, Cb, vnb, dp_new, cf2, dtau, cflnow
   real(dp) :: wpn, cpf
-  logical :: rebuild, need_pin, lp
+  logical :: rebuild, need_pin, lp, globalAmg
 
   if ( first_call ) call setup_coupled
 
@@ -823,8 +829,15 @@ subroutine calc_coupled_pU
   enddo
 
   rebuild = ( nouter == 1 .or. mod(nouter-1, max(cpl_rebuild,1)) == 0 )
-  call amg_setup( amg, numCells, ia, ja, bval, rebuild )
-  call amg_fgmres( amg, solb, rhsb, cpl_tolRel, cpl_tolAbs, cpl_maxit, cpl_restart, res0, resf, its )
+  globalAmg = ( trim(cpl_amg) == 'global' ) .or. ( trim(cpl_amg) == 'auto' .and. parallel )
+  if ( globalAmg ) then
+    gamg%smoother = amg_smoother
+    call dam_setup_block( gamg, 4, numCells, ia, ja, bval, rebuild )
+    call dam_solve_block( gamg, solb, rhsb, cpl_tolRel, cpl_tolAbs, cpl_maxit, cpl_restart, res0, resf, its )
+  else
+    call amg_setup( amg, numCells, ia, ja, bval, rebuild )
+    call amg_fgmres( amg, solb, rhsb, cpl_tolRel, cpl_tolAbs, cpl_maxit, cpl_restart, res0, resf, its )
+  endif
 
   !
   ! Constant mass flow rate: the driving pressure gradient G is an unknown of the coupled system, with the constraint
@@ -833,7 +846,11 @@ subroutine calc_coupled_pU
   if ( const_mflux ) then
     yrhs = 0.0_dp
     yrhs(1,1:numCells) = vol(1:numCells)
-    call amg_fgmres( amg, ysol, yrhs, cpl_tolRel, cpl_tolAbs, cpl_maxit, cpl_restart, res0y, resfy, itsy )
+    if ( globalAmg ) then
+      call dam_solve_block( gamg, ysol, yrhs, cpl_tolRel, cpl_tolAbs, cpl_maxit, cpl_restart, res0y, resfy, itsy )
+    else
+      call amg_fgmres( amg, ysol, yrhs, cpl_tolRel, cpl_tolAbs, cpl_maxit, cpl_restart, res0y, resfy, itsy )
+    endif
     vtot = par_sum( sum( vol(1:numCells) ) )
     ubar = par_sum( sum( solb(1,1:numCells)*vol(1:numCells) ) )/vtot
     ybar = par_sum( sum( ysol(1,1:numCells)*vol(1:numCells) ) )/vtot

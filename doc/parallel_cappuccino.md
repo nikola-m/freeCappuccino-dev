@@ -34,8 +34,28 @@ The standard output of the processes other than 0 goes to `processorN/log`.
   (`local_cell`, `global_cell_value`).
 * Linear solvers (GS, dpcg, iccg, bicgstab, GMRES): halo exchange of the iterate before every matrix-vector product, global
   dot products; ILU/IC preconditioners are block-local (subdomain), which increases the iteration counts (about 2x for PCG-IC0
-  in 2 subdomains). `block_amg` (coupled p-U) and `asimple_amg` build the AMG hierarchy from the subdomain-local matrix
-  (additive Schwarz) and use it as the preconditioner of a global FGMRES.
+  in 2 subdomains, and it keeps growing with the number of subdomains).
+* **Global AMG** (`src/linearSolvers/dist_amg.f90`, iteration counts independent of the number of subdomains): aggregation AMG
+  whose aggregates stay inside a process (pairs of pairs on the strongest couplings, factor ~4 per level), so that the
+  prolongation is process-local while the Galerkin operators `P^T A P` keep the couplings across process boundaries: every
+  coarse level is the distributed matrix of the whole problem, with a halo of its own (`xhalo_t`, `xhalo_setup`,
+  `xhalo_exchange` in `mpi_module`; the coarse halo is built from the aggregate numbers of the halo cells, no global numbering
+  of the fine levels). K-cycle (two flexible minimal-residual steps per coarse level, as AGMG) or V-cycle; hybrid symmetric
+  Gauss-Seidel (Jacobi between processes, l1 term at the interfaces) or process-local block ILU(0) as smoother; the coarsest
+  level (<= `dam_coarse_size` unknowns) is gathered on all processes and solved by a dense LU, i.e. exactly. Block size 1
+  (scalar equations), 3 or 4 (block-coupled). Use it as
+  * `lSolverP = 'amgcg'` (also `lSolverU`, `lSolverT`... ): flexible CG, symmetric matrices (pressure, Poisson-type
+    equations); `'amggmres'`: flexible GMRES, for the others. The hierarchy of each field is kept between the calls, the
+    aggregates are rebuilt every `dam_rebuild`-th call (default 5) or when the sparsity pattern changes, the values are
+    refreshed in every call. The tolerances are those of the other `csrsolve` solvers (L1 residual).
+  * block-coupled solver: `cpl_amg = 'auto'` (default: global AMG in a parallel run, `block_amg` in a serial run), `'global'`,
+    `'local'`; the smoother follows `amg_smoother` (ilu0 by default).
+  * all-speeds SIMPLE `asimple_lSolverP = 'amg'`: `pamg_amg = 'auto'|'global'|'local'`.
+  Parameters (`dam_*`, namelist): `dam_cycle` (1 V, 2 K), `dam_smoother` ('gs' or 'ilu0': prefer ilu0 on meshes with high
+  aspect ratio cells: stretched 2D test 29 -> 15 iterations), `dam_nu1/2`, `dam_theta`, `dam_npass`, `dam_coarse_size`,
+  `dam_kratio`, `dam_rebuild`, `dam_verbose` (prints the levels). Iterations per solve, 3D cavity 40^3 (64000 cells) on
+  1/2/4/8 subdomains (`examples/parallelAMG/scaling.sh`): pressure ICCG to 1e-6: 79/96/96/96, AMG-CG: 12.3/12.3/12.3/12.4;
+  coupled p-U FGMRES per outer iteration: AMG of a subdomain 3.9/8.8/10.1/12.0, global AMG 3.9 on all.
 
 ## What is parallel
 SIMPLE, PISO (BDF1/2/3, CN), the block-coupled p-U solver (also compressible/all-speeds), ASIMPLE all-speeds SIMPLE, the

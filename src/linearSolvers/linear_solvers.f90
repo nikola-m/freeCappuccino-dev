@@ -15,6 +15,7 @@ module linear_solvers
 !      - Gauss-Seidel
 !      - Incomplete Cholesky Preconditioned Conjugate Gradient - iccg
 !      - Diagonally Preconditioned CG - dpcg
+!      - 'amgcg' / 'amggmres': flexible CG / GMRES preconditioned by the distributed aggregation AMG of module dist_amg
 !      - Restarted GMRES with ILU preconditioner  - pmgmres_ilu,
 !      - BiConjugate Gradient Stabilised - BiCGStab with ILU preconditioner,
 !      - or you can call a veriety of solvers from LIS library if the code is compiled with support of this library.
@@ -27,6 +28,7 @@ module linear_solvers
   use parameters
   use geometry, only: numCells,numTotal
   use mpi_module, only: halo_exchange, fine_halo, par_sum
+  use dist_amg, only: dam_csr_solve
   use sparse_matrix, only: nnz, ia, ja, a, diag
 
   implicit none
@@ -76,6 +78,11 @@ subroutine csrsolve(solver, fi, rhs, res0, itr_max, tol_abs, tol_rel, chvar)
   elseif( solver .eq. 'bicgstab' ) then  
 
     call bicgstab( numCells, nnz, ia, ja, a, diag, fi, rhs, res0, itr_max, tol_abs, tol_rel, chvar, ltest ) 
+
+  elseif( solver .eq. 'amgcg' .or. solver .eq. 'amggmres' ) then
+
+    ! Distributed (global) aggregation AMG as preconditioner of flexible CG / GMRES, see module dist_amg.
+    call dam_csr_solve( solver, numCells, ia, ja, a, diag, fi, rhs, res0, itr_max, tol_abs, tol_rel, chvar )
 
   elseif( solver .eq. 'pmgmres' ) then 
 

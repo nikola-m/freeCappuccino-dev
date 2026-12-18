@@ -18,9 +18,12 @@ subroutine read_input_file
   use simple_allspeeds, only: asimple, asimple_urfP, asimple_beta, asimple_lSolverP, asimple_maxitP, &
                               asimple_tolRelP, asimple_tolAbsP, asimple_pseudoCFL, asimple_cflRamp, asimple_wallFunc, &
                               pamg_theta, pamg_coarse_size, &
-                              pamg_nu1, pamg_nu2, pamg_max_levels, pamg_restart, pamg_verbose
+                              pamg_nu1, pamg_nu2, pamg_max_levels, pamg_restart, pamg_verbose, pamg_amg
+  use dist_amg, only: dam_theta, dam_coarse_size, dam_npass, dam_nu1, dam_nu2, dam_cycle, dam_kratio, dam_ktol, &
+                      dam_smoother, dam_l1, dam_rebuild, dam_restart, dam_verbose, dam_max_levels
   use coupled_pU, only: coupled, cpl_maxit, cpl_restart, cpl_tolRel, cpl_tolAbs, cpl_urfP, cpl_rebuild, cpl_contScale, &
                         cpl_rcInteriorOnly, &
+                        cpl_amg, &
                         cpl_rcNonOrth, &
                         cpl_rhoBlend, cpl_pseudoCFL, cpl_cflRamp, &
                         cpl_sutherland, cpl_Tref, cpl_Ssuth, &
@@ -257,6 +260,24 @@ subroutine read_input_file
         pamg_max_levels, &     ! AMG: max. no. of levels.
         pamg_restart, &        ! AMG: FGMRES restart length.
         pamg_verbose, &        ! AMG: print hierarchy.
+        pamg_amg, &            ! AMG of the p' solver: 'global' (dist_amg), 'local' or 'auto' (global if parallel).
+        !
+        ! Distributed (global) AMG, module dist_amg: solvers 'amgcg'/'amggmres' of csrsolve (and the coupled solver, see cpl_amg)
+        !
+        dam_theta, &          ! Strength threshold of the pairwise aggregation.
+        dam_coarse_size, &    ! Dense LU of the coarsest level when its number of unknowns is <= this.
+        dam_npass, &          ! Pairwise aggregation passes per level (1: aggregates of 2 cells, 2: of 4).
+        dam_nu1, &            ! Pre-smoothing sweeps.
+        dam_nu2, &            ! Post-smoothing sweeps.
+        dam_cycle, &          ! 1 = V cycle, 2 = K cycle.
+        dam_kratio, &         ! K-cycle only on levels whose nonzeros are < dam_kratio * those of the finer level.
+        dam_ktol, &           ! K-cycle: second step skipped if the residual dropped below this factor.
+        dam_smoother, &       ! 'gs' hybrid symmetric Gauss-Seidel or 'ilu0' (process-local block ILU(0)).
+        dam_l1, &             ! l1 term at the process interfaces in the Gauss-Seidel smoother.
+        dam_rebuild, &        ! Aggregates rebuilt every dam_rebuild-th solve (values refreshed in between).
+        dam_restart, &        ! FGMRES restart length.
+        dam_verbose, &        ! Print the hierarchy (0/1).
+        dam_max_levels, &     ! Max. no. of levels.
         !
         ! Block-coupled pressure-velocity solver and block AMG (used if coupled=T)
         !
@@ -283,6 +304,7 @@ subroutine read_input_file
         cplbc_mdot, &         ! Mass flow rate through the patch [kg/s] (massflow).
         cplbc_dirx, cplbc_diry, cplbc_dirz, & ! Inflow direction (default: opposite to the patch normal).
         cplbc_urf, &          ! Under-relaxation of the boundary pressure update.
+        cpl_amg, &            ! AMG of the coupled solver: 'global' (dist_amg), 'local' (block_amg) or 'auto' (global if parallel).
         amg_smoother, &       ! AMG smoother: 'ilu0' or 'gs'.
         amg_cycle, &          ! AMG cycle: 1=V, 2=W.
         amg_theta, &          ! AMG strength-of-connection threshold.

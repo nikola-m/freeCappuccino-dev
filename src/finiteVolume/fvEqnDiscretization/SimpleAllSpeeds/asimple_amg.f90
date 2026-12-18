@@ -23,7 +23,8 @@ module asimple_amg
 !    This module is independent of block_amg (which is left untouched).
 !
   use types
-  use mpi_module, only: halo_exchange, fine_halo, par_sum
+  use mpi_module, only: halo_exchange, fine_halo, par_sum, parallel
+  use dist_amg, only: dam_hierarchy, dam_setup_scalar, dam_solve_scalar, dam_next_rebuild
   use geometry, only: numTotal
 
   implicit none
@@ -38,8 +39,12 @@ module asimple_amg
   integer  :: pamg_max_levels  = 25
   integer  :: pamg_restart     = 20        ! GMRES restart length
   logical  :: pamg_verbose     = .false.
+  character(len=6) :: pamg_amg = 'auto'   ! 'global': distributed AMG of module dist_amg (parameters dam_*; iteration counts
+                                          ! independent of the number of subdomains), 'local': the AMG of this module (the
+                                          ! hierarchy of a subdomain only), 'auto': global in a parallel run, local in serial
+  type(dam_hierarchy), save :: gh
 
-  public :: pamg_theta, pamg_coarse_size, pamg_nu1, pamg_nu2, pamg_max_levels, pamg_restart, pamg_verbose
+  public :: pamg_theta, pamg_coarse_size, pamg_nu1, pamg_nu2, pamg_max_levels, pamg_restart, pamg_verbose, pamg_amg
   public :: asimple_amg_solve
 
   type level_t
@@ -75,6 +80,12 @@ subroutine asimple_amg_solve( n, ia, ja, a, rhs, x, tolRel, tolAbs, maxit, res0,
   real(dp), intent(inout) :: x(n)
   real(dp), intent(out) :: res0, res
   integer,  intent(out) :: its
+
+  if ( trim(pamg_amg) == 'global' .or. ( trim(pamg_amg) == 'auto' .and. parallel ) ) then
+    call dam_setup_scalar( gh, n, ia(1:n+1), ja(1:ia(n+1)-1), a(1:ia(n+1)-1), dam_next_rebuild( gh ) )
+    call dam_solve_scalar( gh, x, rhs, tolRel, tolAbs, maxit, pamg_restart, res0, res, its )
+    return
+  endif
 
   call amg_setup( n, ia, ja, a )
   call fgmres( rhs, x, tolRel, tolAbs, maxit, res0, res, its )

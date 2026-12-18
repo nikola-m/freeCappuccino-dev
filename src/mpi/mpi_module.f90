@@ -69,6 +69,19 @@ module mpi_module
   end type
 
   type(halo_t), save :: fine_halo   ! the mesh of module geometry: slot = iBndValueStart(ib)+i
+
+  ! General halo of a distributed matrix level (algebraic multigrid): the rows sent to a neighbour and the number of
+  ! rows received from it differ. Received values are stored contiguously after the n local rows, in the order of the
+  ! neighbours; the rows requested from neighbour k are roff(k):roff(k+1)-1, the rows sent soff(k):soff(k+1)-1.
+  type xhalo_t
+    integer :: nnb = 0                            ! number of neighbouring processes
+    integer :: ns = 0, nr = 0                     ! number of rows sent / received
+    integer,  allocatable :: rank(:)              ! [nnb] neighbour ranks
+    integer,  allocatable :: soff(:), roff(:)     ! [nnb+1]
+    integer,  allocatable :: scell(:)             ! [ns] local row sent
+    real(dp), allocatable :: sbuf(:), rbuf(:)
+    integer,  allocatable :: req(:)
+  end type
   logical, allocatable :: isproc(:)    ! [numBoundaryFaces] the boundary face belongs to a 'process' patch (set in setup_process_connectivity)
 
   integer, private :: ntags = 0
@@ -555,6 +568,129 @@ subroutine halo_add(h, a)
   call halo_finish( h )
   do i = 1, h%n
     a(h%cell(i)) = a(h%cell(i)) + h%rbuf(i)
+  enddo
+end subroutine
+
+
+
+subroutine xhalo_from_halo(xh, h)
+!
+! The halo of the mesh (fine_halo) as xhalo_t: sent rows h%cell, received value i of the halo goes to row n+i.
+!
+  implicit none
+  type(xhalo_t), intent(inout) :: xh
+  type(halo_t), intent(in) :: h
+  xh%nnb = h%nnb
+  xh%ns = h%n
+  xh%nr = h%n
+  if ( allocated(xh%rank) ) deallocate( xh%rank, xh%soff, xh%roff, xh%req )
+  if ( allocated(xh%scell) ) deallocate( xh%scell )
+  allocate( xh%rank(max(h%nnb,1)), xh%soff(h%nnb+1), xh%roff(h%nnb+1), xh%req(max(2*h%nnb,1)), xh%scell(max(h%n,1)) )
+  if ( h%nnb > 0 ) then
+    xh%rank(1:h%nnb) = h%rank
+    xh%soff = h%off
+    xh%roff = h%off
+  else
+    xh%soff = 1
+    xh%roff = 1
+  endif
+  if ( h%n > 0 ) xh%scell(1:h%n) = h%cell
+end subroutine
+
+
+subroutine xhalo_setup(xh, nnb, ranks, nreq, reqlist)
+!
+! Builds the halo from the requests: this process needs nreq(k) rows of neighbour ranks(k); reqlist holds their
+! indices (local to the neighbour), concatenated in the order of the neighbours. The requests are exchanged here, so
+! that the sent rows are known. Collective among the neighbours (a neighbour with nothing to ask is told 0).
+!
+  implicit none
+  type(xhalo_t), intent(inout) :: xh
+  integer, intent(in) :: nnb, ranks(:), nreq(:), reqlist(:)
+  integer :: k
+#ifdef USE_MPI
+  integer :: ierr, nsend(max(nnb,1)), nq(max(nnb,1))
+#endif
+
+  if ( allocated(xh%rank) ) deallocate( xh%rank, xh%soff, xh%roff, xh%req )
+  if ( allocated(xh%scell) ) deallocate( xh%scell )
+  if ( allocated(xh%sbuf) ) deallocate( xh%sbuf, xh%rbuf )
+  xh%nnb = nnb
+  allocate( xh%rank(max(nnb,1)), xh%soff(nnb+1), xh%roff(nnb+1), xh%req(max(2*nnb,1)) )
+  xh%roff(1) = 1
+  xh%soff(1) = 1
+  do k = 1, nnb
+    xh%rank(k) = ranks(k)
+    xh%roff(k+1) = xh%roff(k) + nreq(k)
+  enddo
+  xh%nr = xh%roff(nnb+1) - 1
+#ifdef USE_MPI
+  nsend = 0
+  do k = 1, nnb
+    nq(k) = nreq(k)
+    call MPI_Irecv( nsend(k), 1, MPI_INTEGER, ranks(k), 77001, MPI_COMM_WORLD, xh%req(k), ierr )
+  enddo
+  do k = 1, nnb
+    call MPI_Isend( nq(k), 1, MPI_INTEGER, ranks(k), 77001, MPI_COMM_WORLD, xh%req(nnb+k), ierr )
+  enddo
+  if ( nnb > 0 ) call MPI_Waitall( 2*nnb, xh%req, MPI_STATUSES_IGNORE, ierr )
+  do k = 1, nnb
+    xh%soff(k+1) = xh%soff(k) + nsend(k)
+  enddo
+  xh%ns = xh%soff(nnb+1) - 1
+  allocate( xh%scell(max(xh%ns,1)) )
+  do k = 1, nnb
+    call MPI_Irecv( xh%scell(xh%soff(k)), nsend(k), MPI_INTEGER, ranks(k), 77002, MPI_COMM_WORLD, xh%req(k), ierr )
+  enddo
+  do k = 1, nnb
+    call MPI_Isend( reqlist(xh%roff(k)), nreq(k), MPI_INTEGER, ranks(k), 77002, MPI_COMM_WORLD, xh%req(nnb+k), ierr )
+  enddo
+  if ( nnb > 0 ) call MPI_Waitall( 2*nnb, xh%req, MPI_STATUSES_IGNORE, ierr )
+#else
+  xh%soff = 1
+  xh%ns = 0
+  allocate( xh%scell(1) )
+#endif
+
+end subroutine
+
+
+subroutine xhalo_exchange(xh, nv, n, x)
+!
+! x(1:nv, n+i) <- x(1:nv, row) of the neighbours, for the nr halo rows; rows scell are sent.
+!
+  implicit none
+  type(xhalo_t), intent(inout) :: xh
+  integer, intent(in) :: nv, n
+  real(dp), intent(inout) :: x(nv,*)
+  integer :: i
+#ifdef USE_MPI
+  integer :: k, i0, len, ierr
+#endif
+
+  if ( xh%nnb == 0 ) return
+  if ( allocated(xh%sbuf) ) then
+    if ( size(xh%sbuf) < nv*max(xh%ns,xh%nr,1) ) deallocate( xh%sbuf, xh%rbuf )
+  endif
+  if ( .not. allocated(xh%sbuf) ) allocate( xh%sbuf(nv*max(xh%ns,xh%nr,1)), xh%rbuf(nv*max(xh%ns,xh%nr,1)) )
+  do i = 1, xh%ns
+    xh%sbuf(nv*(i-1)+1:nv*i) = x(1:nv,xh%scell(i))
+  enddo
+#ifdef USE_MPI
+  do k = 1, xh%nnb
+    i0 = nv*(xh%roff(k)-1) + 1
+    len = nv*(xh%roff(k+1) - xh%roff(k))
+    call MPI_Irecv( xh%rbuf(i0), len, MPI_DOUBLE_PRECISION, xh%rank(k), 77003, MPI_COMM_WORLD, xh%req(k), ierr )
+  enddo
+  do k = 1, xh%nnb
+    i0 = nv*(xh%soff(k)-1) + 1
+    len = nv*(xh%soff(k+1) - xh%soff(k))
+    call MPI_Isend( xh%sbuf(i0), len, MPI_DOUBLE_PRECISION, xh%rank(k), 77003, MPI_COMM_WORLD, xh%req(xh%nnb+k), ierr )
+  enddo
+  call MPI_Waitall( 2*xh%nnb, xh%req, MPI_STATUSES_IGNORE, ierr )
+#endif
+  do i = 1, xh%nr
+    x(1:nv,n+i) = xh%rbuf(nv*(i-1)+1:nv*i)
   enddo
 end subroutine
 

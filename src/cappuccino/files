@@ -33,6 +33,7 @@ statistics.f90
 fvxGradient.f90
 scalar_fluxes.f90
 LIS_linear_solvers.f90
+dist_amg.f90
 linear_solvers.f90
 block_amg.f90
 updateBoundary.f90

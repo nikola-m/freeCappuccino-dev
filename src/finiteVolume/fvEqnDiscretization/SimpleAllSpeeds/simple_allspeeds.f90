@@ -70,7 +70,7 @@ module simple_allspeeds
   use velocity, only: calcuvw, calcU, updateVelocityAtBoundary
   use allspeeds, only: as_init, as_time_levels, as_ready, update_density, den_o, den_oo, tc0, tc1, tc2, speed_of_sound_sq
   use asimple_amg, only: asimple_amg_solve, pamg_theta, pamg_coarse_size, pamg_nu1, pamg_nu2, pamg_max_levels, &
-                         pamg_restart, pamg_verbose
+                         pamg_restart, pamg_verbose, pamg_amg
   use asimple_wallfun, only: asimple_wallFunc, update_wall_viscosity
   use implicit_bc_compressible, only: bckind, bcmode, bc_setup, bc_prepare_face, mdot_face, edir, U_set, &
                                       BCK_DEFAULT, BCK_COMP_INLET, BCK_MASSFLOW, BCK_TOTAL_PRESSURE, BCK_STAGNATION, &
@@ -95,7 +95,8 @@ module simple_allspeeds
   public :: asimple_pseudoCFL, asimple_cflRamp
   public :: calc_simple_allspeeds
   ! Re-exported so that read_input only needs this module
-  public :: pamg_theta, pamg_coarse_size, pamg_nu1, pamg_nu2, pamg_max_levels, pamg_restart, pamg_verbose, asimple_wallFunc
+  public :: pamg_theta, pamg_coarse_size, pamg_nu1, pamg_nu2, pamg_max_levels, pamg_restart, pamg_verbose, pamg_amg
+  public :: asimple_wallFunc
 
   real(dp), allocatable, save :: capf(:)        ! cap  of inner faces and (numInnerFaces+1..) periodic face pairs
   real(dp), allocatable, save :: cvP(:), cvN(:) ! convective density-pressure coefficients of the same faces
