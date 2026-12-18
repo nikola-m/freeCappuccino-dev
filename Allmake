@@ -40,6 +40,9 @@ fi
 # Make dbns explicit density-based compressible flow solver:
 make execut=bin/dbns makefile_dir=applications/dbns BUILD_DIR=build-dbns
 
+# Make dbmf explicit density-based compressible multifluid solver (five-equation model, shock - bubble interaction, RMI):
+make execut=bin/dbmf makefile_dir=applications/dbmf BUILD_DIR=build-dbmf
+
 # Make dbns-fmg-fas, dbns with agglomeration multigrid (FAS / FMG-FAS) - single process version:
 make execut=bin/dbns-fmg-fas makefile_dir=applications/dbns-fmg-fas BUILD_DIR=build-dbns-fmg-fas
 #
